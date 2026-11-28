@@ -436,6 +436,9 @@ class HealthResponse(BaseModel):
     """Response model for health endpoint."""
     status: str
     bootstrapped: bool              # False until the accounts bootstrap push lands
+    # accounts refused the agent identity this agent sends beside the user's session: accounts' poll re-pushes the
+    # bootstrap, which carries a fresh one (holds slice 3). Absent on an older agent, which reads as false.
+    agent_identity_refused: bool = False
     configured: bool                # an Anthropic key is set (any non-"missing" status)
     anthropic_key_status: str       # missing | ok | invalid | unvalidated
     workspace: str
@@ -688,7 +691,8 @@ async def _ensure_deployment_token(auth_token: Optional[str]) -> None:
     url = f"{accounts_url}{cloud_deployments.API}/accounts/{user}/deployment-token"
     try:
         async with httpx.AsyncClient(timeout=10.0) as http:
-            resp = await http.post(url, headers={"Authorization": f"Bearer {auth_token}"})
+            resp = await http.post(url, headers=auth.accounts_headers(auth_token))
+            auth.observe_accounts_reply(resp)
         if resp.status_code >= 400:
             logger.warning("Could not mint a deployment token (HTTP %s); a deployment with a "
                            "broker or Precision Alpha cannot be provisioned until this works",
@@ -1194,7 +1198,8 @@ async def _report_usage_to_accounts(conversation_id: str, model: str,
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(url, json=body,
-                                     headers={"Authorization": f"Bearer {auth_token}"})
+                                     headers=auth.accounts_headers(auth_token))
+            auth.observe_accounts_reply(resp)
             if resp.status_code >= 400:
                 logger.warning("Usage report to accounts returned %s for %s",
                                resp.status_code, conversation_id)
@@ -1218,7 +1223,8 @@ async def _report_satisfaction_to_accounts(conversation_id: str, rank: int, reas
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(url, json=body,
-                                     headers={"Authorization": f"Bearer {auth_token}"})
+                                     headers=auth.accounts_headers(auth_token))
+            auth.observe_accounts_reply(resp)
             if resp.status_code >= 400:
                 logger.warning("Satisfaction report returned %s for %s",
                                resp.status_code, conversation_id)
@@ -1251,7 +1257,8 @@ async def _report_descriptor_to_accounts(conversation_id: str, descriptor_text: 
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.patch(url, json={"deployment_descriptor": descriptor_text},
-                                      headers={"Authorization": f"Bearer {auth_token}"})
+                                      headers=auth.accounts_headers(auth_token))
+            auth.observe_accounts_reply(resp)
             if resp.status_code >= 400:
                 logger.warning("Descriptor report returned %s for %s",
                                resp.status_code, conversation_id)
@@ -1290,7 +1297,8 @@ async def _report_foundry_intent_to_accounts(intended: str, source: str,
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(url, json={"intended": intended, "source": source},
-                                     headers={"Authorization": f"Bearer {auth_token}"})
+                                     headers=auth.accounts_headers(auth_token))
+            auth.observe_accounts_reply(resp)
         if resp.status_code // 100 == 2:
             logger.info("Foundry intent recorded with accounts: %s (%s)", intended, source)
             return True
@@ -1335,7 +1343,8 @@ def _build_reporting_mcp(auth_token: Optional[str], conversation_id: Optional[st
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(url, json=body,
-                                         headers={"Authorization": f"Bearer {auth_token}"})
+                                         headers=auth.accounts_headers(auth_token))
+                auth.observe_accounts_reply(resp)
             if resp.status_code // 100 == 2:
                 data = resp.json() if resp.content else {}
                 # accounts returns the created tracking-issue id under "ticket"
@@ -2787,6 +2796,8 @@ async def health():
     return HealthResponse(
         status="healthy",
         bootstrapped=_bootstrapped,
+        # accounts refused this agent's identity: its poll re-pushes the bootstrap, which carries a fresh one
+        agent_identity_refused=auth.identity_refused(),
         configured=(anthropic_key_status != "missing"),
         anthropic_key_status=anthropic_key_status,
         agent_version=AGENT_VERSION,
@@ -2919,6 +2930,8 @@ async def bootstrap(authorization: Optional[str] = Header(default=None)):
     broker.configure(credentials)
     # Before the key: validating it must go to wherever it will be used.
     _apply_gateway_url(claims.get("llm_gateway_url"))
+    # DAT-498 slice 3: this agent's own identity, sent back beside the user's session on every call to accounts
+    auth.set_agent_identity(claims.get("agent_identity"))
     _apply_anthropic_key()
     _apply_credentials_env()
     _bootstrapped = True

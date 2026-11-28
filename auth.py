@@ -84,6 +84,77 @@ def username() -> str | None:
     return _AGENT_USERNAME
 
 
+# The agent's own identity (DAT-498 slice 3), from the bootstrap token's `agent_identity` claim. Sent back to accounts
+# beside the user's session on every call, so accounts tells a call made THROUGH this agent from one the user made
+# themselves, and holds its destructive calls for the owner's approval in the console. Opaque here: accounts signs and
+# checks it; it grants nothing. None until bootstrap, or when accounts is too old to issue one (then no header is sent).
+AGENT_IDENTITY_HEADER = "X-Agent-Identity"
+_AGENT_IDENTITY: str | None = None
+
+
+_IDENTITY_REFUSED = False
+# How many times in a row a re-pushed identity was refused again. Past the cap the agent stops asking: accounts is then
+# issuing identities it cannot verify (a key mismatch), and asking every poll would only re-push a bootstrap a minute.
+_REFUSALS_IN_A_ROW = 0
+MAX_IDENTITY_REFUSALS = 3
+
+
+def set_agent_identity(identity) -> None:
+    """Called by main.py's /bootstrap handler with the token's `agent_identity` claim (absent on an older accounts).
+    A refusal is cleared only by a DIFFERENT identity: the same one again is still the one accounts refused."""
+    global _AGENT_IDENTITY, _IDENTITY_REFUSED
+    new = identity if isinstance(identity, str) and identity else None
+    if new != _AGENT_IDENTITY:
+        _IDENTITY_REFUSED = False
+    _AGENT_IDENTITY = new
+
+
+def is_identity_refusal(resp) -> bool:
+    """Whether this reply is accounts refusing the agent's identity: 401 with `{"error": "AgentIdentityRefused"}`, read
+    from the parsed field, never a substring of the body (a message that merely mentions it is not one)."""
+    try:
+        body = resp.json() if resp is not None and resp.status_code == 401 else None
+        refused = isinstance(body, dict) and body.get("error") == "AgentIdentityRefused"
+    except Exception:
+        refused = False
+    return refused
+
+
+def observe_accounts_reply(resp) -> None:
+    """Called after every call to accounts. On a refused identity (re-keyed, or a stale one) the agent reports
+    `agent_identity_refused` on /health, and accounts' poll re-pushes the bootstrap, which carries a fresh identity.
+    ⚠️ The identity is NOT dropped meanwhile: calls without it would reach accounts as the user's own, never held, which
+    is exactly what the refusal stops. ⚠️ And `bootstrapped` stays true: the agent IS bootstrapped and chat works, so
+    saying otherwise would tell the workspace the box is starting."""
+    global _IDENTITY_REFUSED, _REFUSALS_IN_A_ROW
+    if is_identity_refusal(resp) and not _IDENTITY_REFUSED:
+        _IDENTITY_REFUSED = True
+        _REFUSALS_IN_A_ROW += 1
+        if _REFUSALS_IN_A_ROW > MAX_IDENTITY_REFUSALS:
+            logger.error("accounts has refused this agent's identity %s times in a row, each a fresh one: accounts is "
+                         "issuing identities it cannot verify. No longer asking for another; calls to accounts fail "
+                         "until it is fixed", _REFUSALS_IN_A_ROW)
+        else:
+            logger.warning("accounts refused this agent's identity; asking for a fresh one on /health")
+    elif resp is not None and getattr(resp, "status_code", 0) // 100 == 2:
+        _REFUSALS_IN_A_ROW = 0
+
+
+def identity_refused() -> bool:
+    """What /health reports as `agent_identity_refused`: refused since the identity last changed, and not past the cap."""
+    return _IDENTITY_REFUSED and _REFUSALS_IN_A_ROW <= MAX_IDENTITY_REFUSALS
+
+
+def accounts_headers(token: str, extra: dict | None = None) -> dict:
+    """The headers for one call to accounts with the user's session: the session, and this agent's identity when it has
+    one. EVERY call to accounts goes through here, so none of them reaches accounts as the user's own."""
+    headers = {"Authorization": f"Bearer {token}"}
+    if _AGENT_IDENTITY:
+        headers[AGENT_IDENTITY_HEADER] = _AGENT_IDENTITY
+    headers.update(extra or {})
+    return headers
+
+
 def verify_bootstrap_token(token: str) -> dict:
     """Verify an accounts-signed agent-bootstrap token and return its claims.
 
