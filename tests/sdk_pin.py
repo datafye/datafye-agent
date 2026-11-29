@@ -108,8 +108,8 @@ def test_the_installer_parses_stdout_only_and_says_why():
     check(code != 0 and "timed out after 180s" in err, f"a timeout is named as one ({err})")
     code, err = _run_step("claude-agent-sdk==0.2.152", "0.2.152 HARNESS 2.1.259",
                           "' ; printf 'line one\\nline two\\033[31m' >&2 ; exit 1 ; echo '")
-    check(code != 0 and "\n" not in err and "\033" not in err,
-          f"the reason is quoted on ONE line with control characters dropped ({err!r})")
+    check(code != 0 and "\n" not in err and "\033" not in err and "[31m" not in err and "line two" in err,
+          f"the reason is quoted on ONE line with escape sequences removed whole ({err!r})")
 
 
 def test_a_failed_probe_is_not_repeated_on_every_request():
@@ -141,8 +141,6 @@ def test_a_failed_probe_is_not_repeated_on_every_request():
             t.join()
         gate.set()
         first.join()
-        for t in threads:
-            t.join()
         check(len(calls) == 1, f"20 concurrent requests run ONE probe ({len(calls)})")
         waiting = [r for r in results if r["cli_version_error"] == "probe in progress"]
         check(len(waiting) == 19, f"every request that finds a probe running gets 'probe in progress' ({len(waiting)})")

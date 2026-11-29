@@ -975,9 +975,10 @@ fi
 # succeeds whatever the command inside it did). stdout and stderr are kept APART: only stdout is
 # parsed, so a warning Python prints (at import, or at shutdown after stdout is flushed) can never
 # be read as the version line; stderr is shown only when the probe fails.
-# Quote a command's output inside ONE log line: newlines to spaces, control characters (ANSI colour,
-# progress bars) dropped, capped at 300 characters, so a multi-line crash cannot split the message.
-one_line() { printf '%s' "$1" | tr '\n\r\t' '   ' | tr -d '\000-\037\177' | cut -c1-300; }
+# Quote a command's output inside ONE log line: ANSI escape sequences (colour, progress bars)
+# removed whole, newlines to spaces, any other control character dropped, capped at 300 characters,
+# so a multi-line crash cannot split the message.
+one_line() { printf '%s' "$1" | sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' | tr '\n\r\t' '   ' | tr -d '\000-\037\177' | cut -c1-300; }
 PROBE_ERR=$(mktemp)
 SDK_PROBE=$("${VENV_DIR}/bin/python" - 2>"${PROBE_ERR}" <<'PY'
 import pathlib
