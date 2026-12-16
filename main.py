@@ -238,6 +238,16 @@ os.environ.setdefault("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
 # backgrounded.
 os.environ.setdefault("BASH_MAX_TIMEOUT_MS", os.getenv("DATAFYE_AGENT_BASH_MAX_TIMEOUT_MS", "1800000"))
 
+# How long the SDK waits for the CLI to answer `initialize` (DAT-47). The SDK reads it from
+# CLAUDE_CODE_STREAM_CLOSE_TIMEOUT in THIS process's environment (milliseconds, floored at 60 s),
+# and nothing else reads that variable: not the SDK's other paths, and not the bundled CLI
+# 2.1.259 (searched its binary). At the default 60 s, the first turn after a boot or a wake could
+# fail with `Control request timeout: initialize` while the CLI was still faulting in its binary
+# and waiting on MCP servers (up to 30 s each). 3 minutes covers both with room; a CLI that has
+# not answered by then is broken, not slow. harness.warm_cli removes most of the wait at startup.
+os.environ.setdefault("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT",
+                      os.getenv("DATAFYE_AGENT_INIT_TIMEOUT_MS", "180000"))
+
 # The largest single message the SDK will accept off the CLI's stdout (DAT-204).
 #
 # The SDK frames the CLI's NDJSON output and raises `CLIJSONDecodeError` on any
@@ -2665,6 +2675,20 @@ async def stream_agent_response(
 # -- App Setup -----------------------------------------------------
 
 @asynccontextmanager
+def _warm_harness() -> None:
+    """Startup warm-up of the harness (DAT-47). Logs what it did; never raises."""
+    try:
+        warmed = harness.warm_cli()
+        if warmed["error"]:
+            logger.warning(f"  Harness warm-up: could not read {warmed['path']}: {warmed['error']}")
+        else:
+            logger.info(f"  Harness warm-up: read {warmed['bytes'] // (1024 * 1024)} MB of "
+                        f"{warmed['path']} in {warmed['seconds']} s")
+        harness.describe()
+    except Exception as e:
+        logger.warning(f"  Harness warm-up failed: {e}")
+
+
 async def lifespan(app: FastAPI):
     """Application lifespan handler."""
     logger.info("Datafye Agent Service starting...")
@@ -2696,6 +2720,11 @@ async def lifespan(app: FastAPI):
         logger.info(f"  Fleet memory: {memory.FLEET_DIR}")
     else:
         logger.info("  Fleet memory: none shipped with this build")
+
+    # Warm the harness in the background (DAT-47): read the CLI binary through once, then run the
+    # once-per-process version probe, so the first turn after a boot or a wake starts from a warm
+    # binary instead of racing the SDK's initialize timeout. Never awaited and never raises.
+    warm_up = asyncio.create_task(asyncio.to_thread(_warm_harness))
 
     logger.info(f"  Datafye API MCP server: {DATAFYE_API_MCP_SERVER} ({DATAFYE_API_MCP_URL})")
     if check_api_mcp_reachable(DATAFYE_API_MCP_URL):
@@ -2748,6 +2777,7 @@ async def lifespan(app: FastAPI):
 
     observer.cancel()
     warm_watcher.cancel()
+    warm_up.cancel()
     logger.info("Datafye Agent Service shutting down...")
 
 
@@ -3028,6 +3058,13 @@ def _turn_error_message(err: Exception) -> str:
     better than one that is wrong.
     """
     text = str(err)
+    if "Control request timeout: initialize" in text:
+        # DAT-47: the harness did not finish starting in time. Nothing was lost (the turn never
+        # began), and the next message usually lands on a warm box.
+        return (
+            "Your agent was still starting up and could not take that message in time. Nothing "
+            "was lost; please send it again."
+        )
     if "exceeded maximum buffer size" in text:
         return (
             "That step produced more output than one message can carry, so the turn "

@@ -135,6 +135,43 @@ def _unknown(error: str | None) -> dict[str, Any]:
     }
 
 
+_WARM_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def warm_cli() -> dict[str, Any]:
+    """Read the harness binary once, end to end, so the first turn does not pay for it (DAT-47).
+
+    The first `/v1/chat` after a boot or a wake could die with the SDK's `Control request timeout:
+    initialize`. The SDK gives the CLI 60 s to answer `initialize`, and on a cold box that answer
+    waits on two things in a row: faulting in a ~200 MB binary (on a box fresh from an AMI, EBS
+    fetches those blocks lazily from S3, far slower than a warm read) and the MCP servers, which
+    the CLI waits on for up to 30 s each (`MCP_TIMEOUT`) and whose foundry is often still coming
+    up after a wake.
+
+    Reading the file sequentially pulls every block onto the volume and into the page cache, so
+    that by the time a user types, exec is a warm read. It runs in the background at startup and
+    never raises: a warm-up that broke startup would be worse than the slow first turn.
+    """
+
+    path = _bundled_cli_path() or shutil.which("claude")
+    result: dict[str, Any] = {"path": path, "bytes": 0, "seconds": None, "error": None}
+    if not path:
+        result["error"] = "no bundled Claude Code and no claude on PATH"
+        return result
+    started = time.monotonic()
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while True:
+                chunk = f.read(_WARM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                result["bytes"] += len(chunk)
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+    result["seconds"] = round(time.monotonic() - started, 2)
+    return result
+
+
 def describe() -> dict[str, Any]:
     """The harness this agent runs turns with, for /v1/bom.
 
