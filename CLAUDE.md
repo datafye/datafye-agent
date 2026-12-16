@@ -104,6 +104,7 @@ datafye-agent/
 ├── tests/test_prompt_audit.py  # Dependency-free prompt audit; renders the REAL prompt and pins every claim that has been wrong
 ├── tests/project_archive.py    # 84 unit checks over export/import — most of them the attacks the module must refuse
 ├── tests/project_archive_api.py # The same four routes against a REAL agent process (auth, ceilings, round-trip)
+├── tests/session_purpose.py    # DAT-511: only a session token passes require_self_jwt, every other purpose refused
 ├── requirements.txt # Python dependencies (incl. pyyaml for deployment-descriptor parsing)
 ├── Dockerfile       # Legacy (agent now runs natively, Docker used for Datafye env containers)
 ├── install/
@@ -1767,6 +1768,26 @@ Three details are load-bearing:
 - **The endpoint is gated by a purpose-scoped `agent-lifecycle` token**, not by the user JWT and not left open like `/v1/credentials/update`. That endpoint only writes a cache value; an unauthenticated stop would let anyone who can reach the agent take a user's environment down. A *user* token would be wrong in the other direction — this is accounts acting as accounts, and borrowing a person's identity for a machine call would mint a user-equivalent credential on every dormancy tick. `auth.require_accounts_lifecycle_jwt` demands `purpose=agent-lifecycle` **and** `sub` matching this sandbox; a perfectly valid login token is refused. Both guards now share one `_decode_bearer`, so the signature/issuer/algorithm checks cannot drift between them.
 
 The engine half is in `datafye-deploy`: `stop` no longer aborts when one application fails to shut down, and falls back to the container inventory when the deployment API cannot say which systems are deployed — because the API *is* one of the applications, so the box that most needs stopping was the one where the stop did least.
+
+### Only a SESSION token acts as the user (DAT-511)
+
+`auth.require_self_jwt` guards every user-facing route. It now demands a session token:
+`purpose` absent or `"session"` (`_SESSION_PURPOSES`, mirroring accounts'
+`JwtService.isSessionToken`), and refuses anything else with **401 "Token is not a session token"**.
+
+- ⚠️ **It was a denylist that named only `mfa-pending`.** Accounts signs every token with one key and
+  one issuer, so a valid signature says only "accounts made this". Every other purpose passed as the
+  user, including the **90-day `deployment` token in this agent's own `os.environ`** (DAT-404), which
+  every tool the model runs can read, and MCP / OAuth-client tokens. An allowlist also refuses the
+  purposes accounts has not invented yet.
+- **`absent` stays allowed only until accounts stamps `purpose=session` on every session (DAT-512)**,
+  then both drop it. Datafye sessions carry no purpose today; N5 already requires `session` exactly.
+- Accounts' own calls to guarded routes (reconcile, export, conversation log, archive) use plain
+  `signToken`, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
+  own guards.
+- Tests: `tests/session_purpose.py` (every purpose through the real guard, signature stubbed) and
+  `tests/project_archive_api.py` (signed `deployment`/`mcp`/`agent-bootstrap` tokens refused on a real
+  route). Both fail on the old code.
 
 ### Export and import a project, and the user's memory (DAT-293/300)
 
