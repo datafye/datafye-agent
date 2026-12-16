@@ -1796,7 +1796,7 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
   refuses every credential push.
 - Tests: `tests/credential_push.py`, real agent processes with the setting unset (report), empty,
   `enforce` and mistyped. Report mode is shown APPLYING every failing push (unsigned, a rogue key,
-  expired, the wrong body, the JWKS unreachable); enforce refuses every reason, the 503, a replay, and the secret absent from every response and the log. 47 of its
+  expired, the wrong body, the JWKS unreachable); enforce refuses every reason, the 503, a replay, and the secret absent from every response and the log. 52 of its
   checks fail on the code before this change.
 
 ### Export and import a project, and the user's memory (DAT-293/300)
