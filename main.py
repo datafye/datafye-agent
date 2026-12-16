@@ -245,8 +245,34 @@ os.environ.setdefault("BASH_MAX_TIMEOUT_MS", os.getenv("DATAFYE_AGENT_BASH_MAX_T
 # fail with `Control request timeout: initialize` while the CLI was still faulting in its binary
 # and waiting on MCP servers (up to 30 s each). 3 minutes covers both with room; a CLI that has
 # not answered by then is broken, not slow. harness.warm_cli removes most of the wait at startup.
-os.environ.setdefault("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT",
-                      os.getenv("DATAFYE_AGENT_INIT_TIMEOUT_MS", "180000"))
+_DEFAULT_INIT_TIMEOUT_MS = 180000
+# The SDK floors the wait at 60 s, so anything shorter is a misconfiguration, not a choice.
+_MIN_INIT_TIMEOUT_MS = 60000
+
+
+def _init_timeout_ms() -> str:
+    """The value for CLAUDE_CODE_STREAM_CLOSE_TIMEOUT, validated (review of SUT-291).
+
+    ⚠️ The SDK runs a bare int() on it at the start of EVERY turn, so an empty or "3m" value would
+    fail every chat, and a value in seconds ("180") would quietly floor to 60 s, the very wait
+    this raises. A value already set wins, as before, but only if it is usable; anything that is
+    not a whole number of milliseconds of at least 60000 falls back to the default, with a warning.
+    """
+    preset = os.environ.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT")
+    source, raw = (("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", preset) if preset is not None
+                   else ("DATAFYE_AGENT_INIT_TIMEOUT_MS", os.getenv("DATAFYE_AGENT_INIT_TIMEOUT_MS")))
+    result = str(_DEFAULT_INIT_TIMEOUT_MS)
+    if raw is not None:
+        value = raw.strip()
+        if value.isdigit() and int(value) >= _MIN_INIT_TIMEOUT_MS:
+            result = value
+        else:
+            logger.warning(f"{source}={raw!r} is not a whole number of milliseconds >= "
+                           f"{_MIN_INIT_TIMEOUT_MS}; using {_DEFAULT_INIT_TIMEOUT_MS}")
+    return result
+
+
+os.environ["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] = _init_timeout_ms()
 
 # The largest single message the SDK will accept off the CLI's stdout (DAT-204).
 #
@@ -3059,11 +3085,13 @@ def _turn_error_message(err: Exception) -> str:
     """
     text = str(err)
     if "Control request timeout: initialize" in text:
-        # DAT-47: the harness did not finish starting in time. Nothing was lost (the turn never
-        # began), and the next message usually lands on a warm box.
+        # DAT-47: the harness did not finish starting in time, and the next message usually lands
+        # on a warm box. ⚠️ The user's message was already stored before the SDK started, so a
+        # resend appears twice in the history; say so rather than promise "nothing was lost"
+        # (review of SUT-291). Removing the stored message instead would disturb history replay.
         return (
-            "Your agent was still starting up and could not take that message in time. Nothing "
-            "was lost; please send it again."
+            "Your agent was still starting up and could not answer that message in time. Your "
+            "message is saved in this conversation, so if you send it again it will appear twice."
         )
     if "exceeded maximum buffer size" in text:
         return (

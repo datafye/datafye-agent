@@ -53,6 +53,14 @@ def main():
           "DATAFYE_AGENT_INIT_TIMEOUT_MS overrides the default")
     check(env_after_import({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "90000"}) == "90000",
           "a CLAUDE_CODE_STREAM_CLOSE_TIMEOUT already set wins")
+    # The SDK int()s this on every turn: a bad value must never reach it (review of SUT-291).
+    for bad in ["", "3m", "180", "59999", "-1", "1e5", " "]:
+        check(env_after_import({"DATAFYE_AGENT_INIT_TIMEOUT_MS": bad}) == "180000",
+              f"DATAFYE_AGENT_INIT_TIMEOUT_MS={bad!r} falls back to 180000")
+    check(env_after_import({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "3m"}) == "180000",
+          "an unusable CLAUDE_CODE_STREAM_CLOSE_TIMEOUT is replaced, not passed to the SDK")
+    check(env_after_import({"DATAFYE_AGENT_INIT_TIMEOUT_MS": " 240000 "}) == "240000",
+          "surrounding spaces are tolerated")
 
     print("The installed SDK still reads that variable for initialize")
     import claude_agent_sdk._internal.client as sdk_client
@@ -97,8 +105,9 @@ def main():
     os.environ.setdefault("DATAFYE_AGENT_SKIP_STORE", "1")
     import main as agent_main
     msg = agent_main._turn_error_message(Exception("Control request timeout: initialize"))
-    check("send it again" in msg and "Control request" not in msg,
-          f"initialize timeout is translated ({msg!r})")
+    check("send it again" in msg and "appear twice" in msg and "Control request" not in msg,
+          f"initialize timeout is translated, and says a resend shows twice ({msg!r})")
+    check("Nothing was lost" not in msg, "it does not promise nothing was lost")
     other = agent_main._turn_error_message(Exception("Control request timeout: interrupt"))
     check(other == "Control request timeout: interrupt",
           "other control timeouts keep their own text")
