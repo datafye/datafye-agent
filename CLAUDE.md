@@ -104,6 +104,7 @@ datafye-agent/
 ├── tests/test_prompt_audit.py  # Dependency-free prompt audit; renders the REAL prompt and pins every claim that has been wrong
 ├── tests/project_archive.py    # 84 unit checks over export/import — most of them the attacks the module must refuse
 ├── tests/project_archive_api.py # The same four routes against a REAL agent process (auth, ceilings, round-trip)
+├── tests/credential_push.py    # DAT-510: signed credential pushes, report/enforce modes, against a REAL agent process
 ├── requirements.txt # Python dependencies (incl. pyyaml for deployment-descriptor parsing)
 ├── Dockerfile       # Legacy (agent now runs natively, Docker used for Datafye env containers)
 ├── install/
@@ -1125,7 +1126,7 @@ that grows has to be the volume the data is on.
 | `/bootstrap` | POST | Accounts-only. Bootstrap the agent's identity + credentials-store key from an accounts-signed JWT (`Authorization: Bearer`, `purpose=agent-bootstrap`). Idempotent for the same user; 409 on rebind |
 | `/v1/chat` | POST | SSE streaming chat with agent. JWT-protected; 503 if no Anthropic key, 502 if invalid |
 | `/v1/credentials` | POST | REMOVED — returns 410 Gone; credential writes go through the accounts service |
-| `/v1/credentials/update` | POST | Accounts-only. Push a single credential `{provider, value}` into the encrypted store; 204 |
+| `/v1/credentials/update` | POST | Accounts-only. Push a single credential `{provider, value}` into the encrypted store; 204. Signed by accounts since DAT-510 (`agent-credentials` token bound to the body); refused only in `enforce` mode, see *Credential pushes are signed* |
 | `/v1/activity` | POST | Presence heartbeat from the SPA (DAT-169). Advances `last_chat_activity_at` without running a chat turn, so a user who is *reading* still counts as present. JWT-protected, self-scoped, one assignment and no I/O. 204 |
 | `/v1/foundry/intent` | POST | Accounts-only, `agent-lifecycle`-token-gated. Record the foundry intent accounts has decided (`{intended, source}`); written to the on-disk replica the boot service reads. Errors are reported rather than swallowed — a push that did not land must not look like one that did |
 | `/v1/foundry/stop` | POST | Accounts-only, `agent-lifecycle`-token-gated. Bring the foundry down cleanly before the box is powered off (DAT-125). Returns `{status, detail}` where status is `stopped`/`absent`/`busy`/`failed` — `busy` tells accounts to ABORT the instance stop |
@@ -1480,6 +1481,7 @@ because none of them ran.
 | `DATAFYE_AGENT_MAX_IMPORT_MB` | `512` | Ceiling on an uploaded archive (DAT-293). Enforced by `main._read_capped_body` **while the bytes arrive**, and again in `project_archive` for a direct caller |
 | `DATAFYE_AGENT_MAX_EXPANDED_MB` | `2048` | Ceiling on what an archive expands to, checked entry by entry during extraction — the compressed size bounds nothing on its own (a zip bomb is small) |
 | `DATAFYE_AGENT_MAX_EXPORT_MB` | `1024` | Ceiling on what an export may carry. The memory export **measured this and then never looked at it**, so an oversized tree was archived anyway and failed further down the line as an unexplained `unavailable` |
+| `DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH` | `report` | DAT-510. `report`: check every credential push, log and show the verdict on `/health`, apply it anyway. `enforce`: refuse a push that fails (401; 503 when the JWKS is unreachable). Anything else is read as `enforce`. ⚠️ Enforcing before accounts signs (Accounts 1.0.83) refuses EVERY credential push, the Anthropic key included |
 | `DATAFYE_AGENT_JWT_LEEWAY_SECONDS` | `60` | Clock-skew tolerance applied to time-based JWT claims (iat/nbf/exp) when verifying accounts-signed tokens — avoids "token not yet valid (iat)" failures from clock drift |
 | `DATAFYE_UPGRADE_INACTIVITY_WINDOW` | `120` | Auto-upgrade idle gate (seconds). `upgrade-check.sh` proceeds only when `now - last_chat_activity_at >= this` (plus `running_jobs==0` and `active_proxied_apps==[]`); otherwise it defers to the next tick. See *Auto-upgrade never restarts mid-turn* |
 | `DATAFYE_UPGRADE_JITTER_SECONDS` | `60` | Random pre-download sleep in `upgrade-check.sh` to spread fleet load on `downloads.n5corp.com` (single origin/no CDN) |
@@ -1767,6 +1769,34 @@ Three details are load-bearing:
 - **The endpoint is gated by a purpose-scoped `agent-lifecycle` token**, not by the user JWT and not left open like `/v1/credentials/update`. That endpoint only writes a cache value; an unauthenticated stop would let anyone who can reach the agent take a user's environment down. A *user* token would be wrong in the other direction — this is accounts acting as accounts, and borrowing a person's identity for a machine call would mint a user-equivalent credential on every dormancy tick. `auth.require_accounts_lifecycle_jwt` demands `purpose=agent-lifecycle` **and** `sub` matching this sandbox; a perfectly valid login token is refused. Both guards now share one `_decode_bearer`, so the signature/issuer/algorithm checks cannot drift between them.
 
 The engine half is in `datafye-deploy`: `stop` no longer aborts when one application fails to shut down, and falls back to the container inventory when the deployment API cannot say which systems are deployed — because the API *is* one of the applications, so the box that most needs stopping was the one where the stop did least.
+
+### Credential pushes are signed (DAT-510)
+
+`POST /v1/credentials/update` is reachable from the internet (the jump server routes
+`<username>.app.datafye.io/v1/` to the agent), and it used to take any caller's word: anyone could
+replace a user's Anthropic key, broker or GitHub credentials. Accounts signs every push since
+**Accounts 1.0.83**, and `auth.check_credential_push` verifies it:
+
+- Bearer RS256 from the accounts JWKS, `iss` = the accounts issuer, `aud` = `yukti`,
+  `purpose` = `agent-credentials`, `sub` (and `user_id`, when present) = this box's user.
+- **`req_sha256` = lowercase hex sha256 of the RAW body**, hashed before parsing, so a token lifted
+  off the wire cannot carry a different value.
+- `exp - iat` at most 120 s (30 s skew), and **`jti` is single-use** for the token's lifetime. A jti
+  is recorded only after every other check passes, so a forged token cannot burn a real one's.
+- ⚠️ **The body is never logged or echoed.** The handler takes a `Request`, not a model, because
+  FastAPI's own 422 quotes the input; a bad body gets a fixed 422 message instead.
+- **`DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH`**: `report` (the default for now) applies every push and
+  logs the verdict; `enforce` refuses with 401, or **503 when the JWKS cannot be fetched** (we could
+  not look, which is not a bad token). A mistyped value enforces: a typo in a security setting must
+  not mean "off".
+- **`/health` → `credential_push`**: `{mode, at, signed, reason, applied}` for the LAST push. Read it
+  on a real box before the default moves to `enforce`: `signed: true` is accounts signing.
+- ⚠️ **Flip the default to `enforce` only after 1.0.83 is live on accounts.datafye.io**, in a later
+  agent release (df-release-manager decides when). Enforcing against an accounts that does not sign
+  refuses every credential push.
+- Tests: `tests/credential_push.py`, real agent processes in report, enforce and a mistyped mode, every
+  refusal reason, the 503, a replay, and the secret absent from every response and the log. 47 of its
+  checks fail on the code before this change.
 
 ### Export and import a project, and the user's memory (DAT-293/300)
 
