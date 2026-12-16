@@ -2674,7 +2674,6 @@ async def stream_agent_response(
 
 # -- App Setup -----------------------------------------------------
 
-@asynccontextmanager
 def _warm_harness() -> None:
     """Startup warm-up of the harness (DAT-47). Logs what it did; never raises."""
     try:
@@ -2689,6 +2688,7 @@ def _warm_harness() -> None:
         logger.warning(f"  Harness warm-up failed: {e}")
 
 
+@asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler."""
     logger.info("Datafye Agent Service starting...")

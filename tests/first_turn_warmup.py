@@ -103,6 +103,16 @@ def main():
     check(other == "Control request timeout: interrupt",
           "other control timeouts keep their own text")
 
+    print("The lifespan is still the decorated context manager")
+    # Review of #84: inserting _warm_harness under the existing @asynccontextmanager moved the
+    # decorator onto it, leaving lifespan a bare async generator that Starlette only tolerated.
+    import inspect as _inspect
+    check(hasattr(agent_main.lifespan(agent_main.app), "__aenter__"),
+          "main.lifespan(app) is an async context manager")
+    check(_inspect.isfunction(agent_main._warm_harness)
+          and not hasattr(agent_main._warm_harness, "__wrapped__"),
+          "_warm_harness is a plain, undecorated function")
+
     if FAILED:
         print(f"\n{len(FAILED)} check(s) FAILED")
         sys.exit(1)
