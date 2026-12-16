@@ -114,8 +114,8 @@ class Agent:
     """One agent process with its own state dir, JWKS server and push-auth mode."""
 
     def __init__(self, mode):
-        self.mode = mode
-        self.dir = _TMP / mode
+        self.mode = mode if mode else "empty"
+        self.dir = _TMP / (mode if mode else ("empty" if mode == "" else "default"))
         self.dir.mkdir()
         self.jwks_port = _free_port()
         self.jwks = subprocess.Popen([sys.executable, "-m", "http.server", str(self.jwks_port)],
@@ -131,9 +131,13 @@ class Agent:
             "DATAFYE_AGENT_ACCOUNTS_URL": f"http://127.0.0.1:{self.jwks_port}",
             "DATAFYE_AGENT_ACCOUNTS_ISSUER": _ISSUER,
             "DATAFYE_AGENT_WORKSPACE": str(self.dir / "workspace"),
-            "DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH": mode,
+            "DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH": mode if mode is not None else "",
             "TMPDIR": str(self.dir),
         })
+        if mode is None:
+            # UNSET, not empty: the default is what a box upgraded into this build runs.
+            env.pop("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH", None)
+            self.mode = "default"
         (self.dir / "workspace").mkdir()
         self._log_fh = open(self.log, "w")
         self.proc = subprocess.Popen([sys.executable, "main.py"], cwd=_ROOT, env=env,
@@ -191,8 +195,9 @@ class Agent:
 
 
 def run_report():
-    print("== report mode: every push applied, every verdict visible ==")
-    a = Agent("report")
+    print("== report mode (the variable UNSET): every push applied, every verdict visible ==")
+    # Unset is the case that matters: it is what every box upgraded into this build runs.
+    a = Agent(None)
     try:
         if not (a.up() and a.bootstrap() in (200, 204)):
             check("[report] agent up and bootstrapped", False)
@@ -209,12 +214,49 @@ def run_report():
               lp.get("signed") is False and lp.get("applied") is True, lp)
         check("[report] /health says why", lp.get("reason") == "no Authorization header", lp)
 
+        # Every push that enforce would refuse is APPLIED in report mode: a 204, and /health
+        # recording it as not signed but applied (the handler writes only after that point).
+        failing = [
+            ("a token signed by a key accounts never published",
+             lambda b: _push_token(b, _key=_rogue_pem), "token rejected"),
+            ("an expired token",
+             lambda b: _push_token(b, iat=int(time.time()) - 600, exp=int(time.time()) - 300),
+             "token rejected"),
+            ("a token minted for a different body",
+             lambda b: _push_token(_body("hwai_api_key", 999)), "req_sha256"),
+        ]
+        for i, (name, mint, reason) in enumerate(failing):
+            body = _body("hwai_api_key", 100 + i)
+            r = a.push(body, mint(body))
+            check(f"[report] APPLIED anyway: {name} (204)", r.status_code == 204, r.status_code)
+            lp = a.last_push()
+            check(f"[report] ...recorded as not signed, applied ({reason})",
+                  lp.get("signed") is False and lp.get("applied") is True
+                  and reason in (lp.get("reason") or ""), lp)
+
         body = _body("massive_api_key", 2)
         r = a.push(body, _push_token(body))
         check("[report] a signed push is applied (204)", r.status_code == 204, r.status_code)
         check("[report] ...and lands", a.configured("massive") is True)
         lp = a.last_push()
         check("[report] /health: last push signed", lp.get("signed") is True, lp)
+
+        # Accounts' JWKS unreachable: the agent cannot even look, and still applies the push.
+        # The cached kid would not fetch, so a fresh kid is what makes it go and try.
+        a.jwks.terminate()
+        a.jwks.wait(timeout=10)
+        before = a.configured("connecttrade")
+        for i, provider in enumerate(["connecttrade_client_id", "connecttrade_client_secret",
+                                      "connecttrade_user_id", "connecttrade_user_secret"]):
+            body = _body(provider, 200 + i)
+            r = a.push(body, _push_token(body, _kid=f"rotated-{i}"))
+            check(f"[report] JWKS unreachable, APPLIED anyway: {provider} (204)",
+                  r.status_code == 204, r.status_code)
+        lp = a.last_push()
+        check("[report] ...recorded as JWKS unreachable, applied",
+              lp.get("signed") is False and lp.get("applied") is True
+              and "unreachable" in (lp.get("reason") or ""), lp)
+        check("[report] ...and the pushes landed", before is False and a.configured("connecttrade") is True)
     finally:
         a.stop()
 
@@ -298,6 +340,20 @@ def run_enforce():
         a.stop()
 
 
+def run_empty():
+    print("== set but EMPTY means the default (report) ==")
+    a = Agent("")
+    try:
+        if not (a.up() and a.bootstrap() in (200, 204)):
+            check("[empty] agent up and bootstrapped", False)
+            return
+        check("[empty] /health says report", a.last_push().get("mode") == "report", a.last_push())
+        r = a.push(_body("hwai_api_key", 60))
+        check("[empty] an unsigned push is applied (204)", r.status_code == 204, r.status_code)
+    finally:
+        a.stop()
+
+
 def run_typo():
     print("== a mistyped mode fails closed ==")
     a = Agent("enforec")
@@ -316,6 +372,7 @@ def run_typo():
 try:
     run_report()
     run_enforce()
+    run_empty()
     run_typo()
 finally:
     shutil.rmtree(_TMP, ignore_errors=True)

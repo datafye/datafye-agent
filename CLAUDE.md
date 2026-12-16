@@ -1481,7 +1481,7 @@ because none of them ran.
 | `DATAFYE_AGENT_MAX_IMPORT_MB` | `512` | Ceiling on an uploaded archive (DAT-293). Enforced by `main._read_capped_body` **while the bytes arrive**, and again in `project_archive` for a direct caller |
 | `DATAFYE_AGENT_MAX_EXPANDED_MB` | `2048` | Ceiling on what an archive expands to, checked entry by entry during extraction — the compressed size bounds nothing on its own (a zip bomb is small) |
 | `DATAFYE_AGENT_MAX_EXPORT_MB` | `1024` | Ceiling on what an export may carry. The memory export **measured this and then never looked at it**, so an oversized tree was archived anyway and failed further down the line as an unexplained `unavailable` |
-| `DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH` | `report` | DAT-510. `report`: check every credential push, log and show the verdict on `/health`, apply it anyway. `enforce`: refuse a push that fails (401; 503 when the JWKS is unreachable). Anything else is read as `enforce`. ⚠️ Enforcing before accounts signs (Accounts 1.0.83) refuses EVERY credential push, the Anthropic key included |
+| `DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH` | `report` | DAT-510. `report`: check every credential push, log and show the verdict on `/health`, apply it anyway. `enforce`: refuse a push that fails (401; 503 when the JWKS is unreachable). **Unset or empty means `report`**; any other value is read as `enforce`. The installer never writes it, so an upgraded box runs the default. ⚠️ Enforcing before accounts signs (Accounts 1.0.83) refuses EVERY credential push, the Anthropic key included |
 | `DATAFYE_AGENT_JWT_LEEWAY_SECONDS` | `60` | Clock-skew tolerance applied to time-based JWT claims (iat/nbf/exp) when verifying accounts-signed tokens — avoids "token not yet valid (iat)" failures from clock drift |
 | `DATAFYE_UPGRADE_INACTIVITY_WINDOW` | `120` | Auto-upgrade idle gate (seconds). `upgrade-check.sh` proceeds only when `now - last_chat_activity_at >= this` (plus `running_jobs==0` and `active_proxied_apps==[]`); otherwise it defers to the next tick. See *Auto-upgrade never restarts mid-turn* |
 | `DATAFYE_UPGRADE_JITTER_SECONDS` | `60` | Random pre-download sleep in `upgrade-check.sh` to spread fleet load on `downloads.n5corp.com` (single origin/no CDN) |
@@ -1787,15 +1787,16 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
   FastAPI's own 422 quotes the input; a bad body gets a fixed 422 message instead.
 - **`DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH`**: `report` (the default for now) applies every push and
   logs the verdict; `enforce` refuses with 401, or **503 when the JWKS cannot be fetched** (we could
-  not look, which is not a bad token). A mistyped value enforces: a typo in a security setting must
-  not mean "off".
+  not look, which is not a bad token). Unset or empty means `report`; a mistyped value enforces: a
+  typo in a security setting must not mean "off".
 - **`/health` → `credential_push`**: `{mode, at, signed, reason, applied}` for the LAST push. Read it
   on a real box before the default moves to `enforce`: `signed: true` is accounts signing.
 - ⚠️ **Flip the default to `enforce` only after 1.0.83 is live on accounts.datafye.io**, in a later
   agent release (df-release-manager decides when). Enforcing against an accounts that does not sign
   refuses every credential push.
-- Tests: `tests/credential_push.py`, real agent processes in report, enforce and a mistyped mode, every
-  refusal reason, the 503, a replay, and the secret absent from every response and the log. 47 of its
+- Tests: `tests/credential_push.py`, real agent processes with the setting unset (report), empty,
+  `enforce` and mistyped. Report mode is shown APPLYING every failing push (unsigned, a rogue key,
+  expired, the wrong body, the JWKS unreachable); enforce refuses every reason, the 503, a replay, and the secret absent from every response and the log. 47 of its
   checks fail on the code before this change.
 
 ### Export and import a project, and the user's memory (DAT-293/300)

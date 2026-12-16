@@ -3318,7 +3318,8 @@ class CredentialUpdate(BaseModel):
 # ⚠️ Enforcing against an accounts that does not sign refuses EVERY credential
 # push, the Anthropic key included. Flip the default only after 1.0.83 is live.
 CREDENTIAL_PUSH_AUTH_MODES = ("report", "enforce")
-CREDENTIAL_PUSH_AUTH = os.getenv("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH", "report").strip().lower()
+# Unset OR EMPTY means the default: an empty line in agent.env is "not configured", not a typo.
+CREDENTIAL_PUSH_AUTH = (os.getenv("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH") or "").strip().lower() or "report"
 if CREDENTIAL_PUSH_AUTH not in CREDENTIAL_PUSH_AUTH_MODES:
     # Fail closed: a typo in a security setting must not quietly mean "off".
     logger.error(f"DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH={CREDENTIAL_PUSH_AUTH!r} is not one of "
