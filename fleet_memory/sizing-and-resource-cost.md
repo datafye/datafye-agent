@@ -95,15 +95,27 @@ is 24h, ~150 MB per coin-day for a major pair, trades only.
 
 ## Instance sizes
 
-| Size | vCPU | RAM | Budget (70%) |
-|---|---|---|---|
-| medium | 2 | 8 GiB | ~5.7 GiB |
-| large | 4 | 16 GiB | ~11.5 GiB |
-| **xlarge** | **8** | **31 GiB** | ~22 GiB |
-| 2xlarge | 16 | 62 GiB | ~44 GiB |
+On AWS, where sandboxes run by default, a size is the EC2 `t3` type of the same name:
 
-Only xlarge is measured. Keep peak host usage at or below **70%** of RAM and leave **5 GB**
-disk free. When borderline, ask the user to resize up rather than assuming it fits.
+| Size | AWS type | vCPU | RAM | Budget (70%) | Use it for |
+|---|---|---|---|---|---|
+| medium | `t3.medium` | 2 | 4 GiB | ~2.8 GiB | not a foundry: below the 8 GB minimum |
+| large | `t3.large` | 2 | 8 GiB | ~5.6 GiB | the smallest size that holds a foundry; tight |
+| xlarge | `t3.xlarge` | 4 | 16 GiB | ~11 GiB | a single-dataset fetch and replay |
+| 2xlarge | `t3.2xlarge` | 8 | 32 GiB | ~22 GiB | large multi-symbol, multi-dataset replay |
+
+New accounts start on **large**; older accounts may still be on **medium**, which cannot run a
+foundry at all (a foundry needs at least 8 GB of RAM and 20 GB of disk). Every AWS size has an
+**8 GiB OS disk plus a 32 GiB data volume**: the disk does not grow with the instance.
+
+A single-dataset foundry idles at **~7 GB**, which is already about 88% of a large box. So on
+large, almost any fetch or replay is past the 70% budget: name **xlarge** as the size that fits.
+
+On **Hetzner** the same size names map to other server types, with one disk that cannot be
+grown. Trust the box over this table: `nproc`, `free -m` and `df -h` say what you are on.
+
+Keep peak host usage at or below **70%** of RAM and leave **5 GB** disk free. When borderline,
+ask the user to resize up rather than assuming it fits.
 
 ## Which disk
 
@@ -124,8 +136,9 @@ instance, when the constraint is disk.
 
 ## Provenance
 
-Fetch and replay figures: measured on an xlarge across 47 isolated runs, high-volume
-session, state cleared and history wiped between runs. Biased high on purpose.
+Fetch and replay figures: measured on a 2xlarge (AWS `t3.2xlarge`: 8 vCPU, 31 GiB usable)
+across 47 isolated runs, high-volume session, state cleared and history wiped between runs.
+Biased high on purpose. The other sizes' figures are AWS's t3 specs, not measurements.
 
 The agg model is derived from what the service retains, not measured. Treat it as the right
 shape with an uncertain constant, and prefer clearing state over trusting the arithmetic.
