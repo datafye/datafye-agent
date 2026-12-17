@@ -104,6 +104,7 @@ datafye-agent/
 ├── tests/test_prompt_audit.py  # Dependency-free prompt audit; renders the REAL prompt and pins every claim that has been wrong
 ├── tests/project_archive.py    # 84 unit checks over export/import — most of them the attacks the module must refuse
 ├── tests/project_archive_api.py # The same four routes against a REAL agent process (auth, ceilings, round-trip)
+├── tests/first_turn_warmup.py  # DAT-47: the initialize timeout, the harness warm-up, the retry message
 ├── tests/credential_push.py    # DAT-510: signed credential pushes, report/enforce modes, against a REAL agent process
 ├── tests/session_purpose.py    # DAT-511: only a session token passes require_self_jwt, every other purpose refused
 ├── requirements.txt # Python dependencies (incl. pyyaml for deployment-descriptor parsing)
@@ -688,6 +689,35 @@ you are looking at a dev venv rather than production.
   declares (`_cli_version`), and holds the PATH fallback to that same version; an existing box
   moves to the pin on its next agent upgrade. `tests/sdk_pin.py` covers it. Changing the
   version is the SDK upgrade (DAT-306), never a drive-by edit.
+
+### The first message after a boot or a wake must not time out (DAT-47)
+
+The first `/v1/chat` on a cold box could die with the SDK's **`Control request timeout:
+initialize`**. The SDK gives the CLI **60 s** to answer `initialize`, and on a cold box that answer
+waits on two things in a row: faulting in the ~200 MB bundled binary (on a box fresh from an AMI, EBS
+fetches those blocks lazily, far slower than a warm read) and the MCP servers, which CLI 2.1.259 waits
+on for up to **30 s** each (`MCP_TIMEOUT`, connect 5 s), with the foundry's MCP server often still
+starting after a wake. Three changes:
+
+- **The SDK gets 3 minutes** (`DATAFYE_AGENT_INIT_TIMEOUT_MS`, default 180000), set as
+  `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` in the agent's own environment, which is the ONE variable the SDK
+  reads for it (floored at 60 s). ⚠️ The name is misleading but nothing else reads it: not the SDK's
+  other paths, and not the bundled CLI (its binary was searched). A value already set wins if it is
+  usable. ⚠️ The SDK `int()`s it on EVERY turn, so an empty or `3m` value would fail every chat and a
+  value in seconds (`180`) would floor to 60 s: anything that is not whole milliseconds >= 60000 falls
+  back to 180000 with a warning (`_init_timeout_ms`, from the review of the Sutra port SUT-291).
+- **`harness.warm_cli()` reads the binary end to end at startup**, in the background (`_warm_harness` in
+  the lifespan), then runs the once-per-process version probe. So a boot or a wake has paid for the
+  cold binary before anyone types. It logs `Harness warm-up: read N MB ... in S s`, which is the number
+  to read on a real box. Never raises, never delays `/health`.
+- **A timeout that still happens says the agent was still starting up** (`_turn_error_message`)
+  instead of the transport error. ⚠️ It does NOT promise "nothing was lost": the user's message is
+  stored before the SDK starts, so a resend appears twice in the history, and the message says so.
+
+⚠️ **Not reproduced on a live box.** The cause above is read from the pinned SDK and CLI, not observed;
+the warm-up log line on a freshly provisioned box and on a woken one is what confirms it.
+`tests/first_turn_warmup.py` covers the default and overrides, that the installed SDK still reads the
+variable (an SDK upgrade that renamed it would silently restore the 60 s), the warm-up, and the message.
 
 ### `/health` now says which agent build the box is running
 
@@ -1488,6 +1518,7 @@ because none of them ran.
 | `DATAFYE_UPGRADE_JITTER_SECONDS` | `60` | Random pre-download sleep in `upgrade-check.sh` to spread fleet load on `downloads.n5corp.com` (single origin/no CDN) |
 | `DATAFYE_AUTO_UPGRADE` | - | Set to `1` by `upgrade-check.sh` when it runs the freshly-downloaded `install.sh`. Arms the last-moment `running_jobs` re-check at the top of `install.sh` that aborts a mid-turn restart. Unset on fresh/manual installs (never blocked) |
 | `DATAFYE_AGENT_MAX_BUFFER_SIZE` | `16777216` | The SDK's `max_buffer_size` (DAT-204) — the largest single message accepted off the CLI's stdout. The SDK default of 1 MB is small enough for one chart to exceed, and exceeding it ends the **turn**, not just the tool call. `READ_REFUSE_BYTES` (half this) is where `guard_oversized_read` refuses a `Read` outright |
+| `DATAFYE_AGENT_INIT_TIMEOUT_MS` | `180000` | How long the SDK waits for the CLI to answer `initialize` (DAT-47), passed as `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT`; a usable value already set there wins. Anything that is not whole milliseconds >= 60000 (empty, `3m`, `180`) falls back to 180000 with a warning, because the SDK `int()`s it every turn |
 | `DATAFYE_AGENT_BASH_MAX_TIMEOUT_MS` | `1800000` | The value `main.py` puts in the harness's own `BASH_MAX_TIMEOUT_MS` (DAT-203) — the ceiling on how long a foreground Bash command may run before the harness moves it to the background. 30 minutes, clearing the ~17-minute cold provision. A pre-set `BASH_MAX_TIMEOUT_MS` wins over both. See *Long environment commands run in the foreground* |
 
 ### A default pointing at a domain we no longer own (DAT-224)

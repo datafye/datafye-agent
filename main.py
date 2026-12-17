@@ -238,6 +238,42 @@ os.environ.setdefault("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
 # backgrounded.
 os.environ.setdefault("BASH_MAX_TIMEOUT_MS", os.getenv("DATAFYE_AGENT_BASH_MAX_TIMEOUT_MS", "1800000"))
 
+# How long the SDK waits for the CLI to answer `initialize` (DAT-47). The SDK reads it from
+# CLAUDE_CODE_STREAM_CLOSE_TIMEOUT in THIS process's environment (milliseconds, floored at 60 s),
+# and nothing else reads that variable: not the SDK's other paths, and not the bundled CLI
+# 2.1.259 (searched its binary). At the default 60 s, the first turn after a boot or a wake could
+# fail with `Control request timeout: initialize` while the CLI was still faulting in its binary
+# and waiting on MCP servers (up to 30 s each). 3 minutes covers both with room; a CLI that has
+# not answered by then is broken, not slow. harness.warm_cli removes most of the wait at startup.
+_DEFAULT_INIT_TIMEOUT_MS = 180000
+# The SDK floors the wait at 60 s, so anything shorter is a misconfiguration, not a choice.
+_MIN_INIT_TIMEOUT_MS = 60000
+
+
+def _init_timeout_ms() -> str:
+    """The value for CLAUDE_CODE_STREAM_CLOSE_TIMEOUT, validated (review of SUT-291).
+
+    ⚠️ The SDK runs a bare int() on it at the start of EVERY turn, so an empty or "3m" value would
+    fail every chat, and a value in seconds ("180") would quietly floor to 60 s, the very wait
+    this raises. A value already set wins, as before, but only if it is usable; anything that is
+    not a whole number of milliseconds of at least 60000 falls back to the default, with a warning.
+    """
+    preset = os.environ.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT")
+    source, raw = (("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", preset) if preset is not None
+                   else ("DATAFYE_AGENT_INIT_TIMEOUT_MS", os.getenv("DATAFYE_AGENT_INIT_TIMEOUT_MS")))
+    result = str(_DEFAULT_INIT_TIMEOUT_MS)
+    if raw is not None:
+        value = raw.strip()
+        if value.isdigit() and int(value) >= _MIN_INIT_TIMEOUT_MS:
+            result = value
+        else:
+            logger.warning(f"{source}={raw!r} is not a whole number of milliseconds >= "
+                           f"{_MIN_INIT_TIMEOUT_MS}; using {_DEFAULT_INIT_TIMEOUT_MS}")
+    return result
+
+
+os.environ["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] = _init_timeout_ms()
+
 # The largest single message the SDK will accept off the CLI's stdout (DAT-204).
 #
 # The SDK frames the CLI's NDJSON output and raises `CLIJSONDecodeError` on any
@@ -2668,6 +2704,20 @@ async def stream_agent_response(
 
 # -- App Setup -----------------------------------------------------
 
+def _warm_harness() -> None:
+    """Startup warm-up of the harness (DAT-47). Logs what it did; never raises."""
+    try:
+        warmed = harness.warm_cli()
+        if warmed["error"]:
+            logger.warning(f"  Harness warm-up: could not read {warmed['path']}: {warmed['error']}")
+        else:
+            logger.info(f"  Harness warm-up: read {warmed['bytes'] // (1024 * 1024)} MB of "
+                        f"{warmed['path']} in {warmed['seconds']} s")
+        harness.describe()
+    except Exception as e:
+        logger.warning(f"  Harness warm-up failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler."""
@@ -2700,6 +2750,11 @@ async def lifespan(app: FastAPI):
         logger.info(f"  Fleet memory: {memory.FLEET_DIR}")
     else:
         logger.info("  Fleet memory: none shipped with this build")
+
+    # Warm the harness in the background (DAT-47): read the CLI binary through once, then run the
+    # once-per-process version probe, so the first turn after a boot or a wake starts from a warm
+    # binary instead of racing the SDK's initialize timeout. Never awaited and never raises.
+    warm_up = asyncio.create_task(asyncio.to_thread(_warm_harness))
 
     logger.info(f"  Datafye API MCP server: {DATAFYE_API_MCP_SERVER} ({DATAFYE_API_MCP_URL})")
     if check_api_mcp_reachable(DATAFYE_API_MCP_URL):
@@ -2752,6 +2807,7 @@ async def lifespan(app: FastAPI):
 
     observer.cancel()
     warm_watcher.cancel()
+    warm_up.cancel()
     logger.info("Datafye Agent Service shutting down...")
 
 
@@ -3033,6 +3089,15 @@ def _turn_error_message(err: Exception) -> str:
     better than one that is wrong.
     """
     text = str(err)
+    if "Control request timeout: initialize" in text:
+        # DAT-47: the harness did not finish starting in time, and the next message usually lands
+        # on a warm box. ⚠️ The user's message was already stored before the SDK started, so a
+        # resend appears twice in the history; say so rather than promise "nothing was lost"
+        # (review of SUT-291). Removing the stored message instead would disturb history replay.
+        return (
+            "Your agent was still starting up and could not answer that message in time. Your "
+            "message is saved in this conversation, so if you send it again it will appear twice."
+        )
     if "exceeded maximum buffer size" in text:
         return (
             "That step produced more output than one message can carry, so the turn "
