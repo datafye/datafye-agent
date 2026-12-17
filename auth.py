@@ -328,3 +328,124 @@ async def require_self_jwt(authorization: str | None = Header(default=None)) -> 
     _require_session_token(claims)
     _require_mfa_satisfied(claims)
     return claims
+
+
+# -- Credential pushes from accounts (DAT-510) ------------------------------
+#
+# POST /v1/credentials/update is reachable from the internet (the jump server
+# routes <username>.app.datafye.io/v1/ to the agent), and it used to take any
+# caller's word. Accounts now signs every push (Accounts 1.0.83). The contract:
+#
+#   Authorization: Bearer <RS256 JWT from the accounts JWKS>
+#     iss          the accounts issuer
+#     sub, user_id this box's username
+#     purpose      "agent-credentials"
+#     aud          "yukti"
+#     req_sha256   lowercase hex sha256 of the RAW request body
+#     iat, exp     exp = iat + 120
+#     jti          unique; a replay inside its lifetime is refused
+#
+# The body hash binds the token to the one credential it was minted for, so a
+# token lifted off the wire cannot carry a different value.
+
+PURPOSE_AGENT_CREDENTIALS = "agent-credentials"
+CREDENTIALS_AUDIENCE = "yukti"
+# Accounts mints these for 120 s. Anything that claims to live longer was not
+# minted by that code path, so it is refused rather than trusted for longer.
+CREDENTIAL_PUSH_MAX_LIFETIME_SECONDS = 120
+# Tighter than the session leeway: a push is minted and sent within a second.
+_CREDENTIAL_PUSH_LEEWAY_SECONDS = 30
+
+# jti -> exp (epoch seconds). Held only for the token's lifetime, so it stays
+# tiny: accounts pushes a handful of credentials per bootstrap or user edit.
+_seen_push_jtis: dict[str, float] = {}
+
+
+class CredentialPushCheck:
+    """The verdict on one push. `reason` is safe to log and to show on /health:
+    it never carries the body, the token, or a claim value."""
+
+    __slots__ = ("ok", "reason", "unavailable")
+
+    def __init__(self, ok: bool, reason: str, unavailable: bool = False):
+        self.ok = ok
+        self.reason = reason
+        # The JWKS could not be fetched: we could not LOOK, which is not the
+        # same as a bad token (503, not 401, when enforcing).
+        self.unavailable = unavailable
+
+
+def _forget_expired_push_jtis(now: float) -> None:
+    for jti in [j for j, exp in _seen_push_jtis.items() if exp + _CREDENTIAL_PUSH_LEEWAY_SECONDS < now]:
+        del _seen_push_jtis[jti]
+
+
+def check_credential_push(authorization: str | None, raw_body: bytes, now: float | None = None) -> CredentialPushCheck:
+    """Verify a credential push against the DAT-510 contract. Never raises.
+
+    The caller decides what a failed check means (report-only or refuse); this
+    only says whether the push is accounts', for this box, for this body.
+    """
+    import hashlib
+    import hmac
+    import time
+
+    now = time.time() if now is None else now
+    if _AGENT_USERNAME is None:
+        return CredentialPushCheck(False, "agent not bootstrapped")
+    if not authorization:
+        return CredentialPushCheck(False, "no Authorization header")
+    if not authorization.lower().startswith("bearer "):
+        return CredentialPushCheck(False, "Authorization is not a Bearer token")
+    token = authorization[len("Bearer "):].strip()
+
+    try:
+        signing_key = _jwks_client.get_signing_key_from_jwt(token)
+    except jwt.PyJWKClientConnectionError:
+        return CredentialPushCheck(False, "accounts JWKS unreachable", unavailable=True)
+    except jwt.PyJWTError as e:
+        return CredentialPushCheck(False, f"no accounts key for this token ({type(e).__name__})")
+
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            issuer=EXPECTED_ISSUER,
+            audience=CREDENTIALS_AUDIENCE,
+            leeway=_CREDENTIAL_PUSH_LEEWAY_SECONDS,
+            options={"require": ["exp", "iat", "jti", "sub", "aud", "iss"]},
+        )
+    except jwt.PyJWTError as e:
+        # PyJWT's messages name the failed check ("Signature has expired",
+        # "Invalid audience"), never a value.
+        return CredentialPushCheck(False, f"token rejected: {e}")
+
+    if claims.get("purpose") != PURPOSE_AGENT_CREDENTIALS:
+        return CredentialPushCheck(False, "token is not an agent-credentials token")
+    if claims.get("sub") != _AGENT_USERNAME:
+        return CredentialPushCheck(False, "token was minted for another user")
+    if "user_id" in claims and claims.get("user_id") != _AGENT_USERNAME:
+        return CredentialPushCheck(False, "token user_id is not this box's user")
+    try:
+        lifetime = float(claims["exp"]) - float(claims["iat"])
+    except (TypeError, ValueError):
+        return CredentialPushCheck(False, "token exp/iat unreadable")
+    if lifetime > CREDENTIAL_PUSH_MAX_LIFETIME_SECONDS:
+        return CredentialPushCheck(False, "token lives longer than a credential push may")
+
+    expected = hashlib.sha256(raw_body).hexdigest()
+    claimed = claims.get("req_sha256")
+    if not isinstance(claimed, str) or not hmac.compare_digest(claimed, expected):
+        return CredentialPushCheck(False, "req_sha256 does not match the body")
+
+    jti = claims.get("jti")
+    if not isinstance(jti, str) or not jti:
+        return CredentialPushCheck(False, "token jti unreadable")
+    _forget_expired_push_jtis(now)
+    if jti in _seen_push_jtis:
+        return CredentialPushCheck(False, "token already used (replay)")
+    # Recorded only once every other check has passed, so a forged token
+    # cannot burn a real token's jti ahead of it.
+    _seen_push_jtis[jti] = float(claims["exp"])
+    return CredentialPushCheck(True, "signed by accounts")
