@@ -10,7 +10,7 @@ uses less. Under-estimating is the failure mode we avoid, so round up and apply 
 headroom rule.
 
 Units: **disk in MB = 10^6 bytes**; **memory / RAM in MiB/GiB = 2^20 / 2^30 bytes**.
-Measured empirically on an **xlarge** (8 vCPU, 31 GiB RAM, 32 GB disk), Datafye
+Measured empirically on a **2xlarge** (AWS `t3.2xlarge`: 8 vCPU, 31 GiB RAM usable, 32 GB disk), Datafye
 foundry `2.0.28`, SIP and Crypto via Polygon plus Synthetic, high-volume session
 2026-07-17 (47 isolated runs). See "Methodology" and the raw CSV for provenance.
 
@@ -184,17 +184,28 @@ buffer ceiling applies if you ever fetch many coins at once. Multi-day is linear
 
 ## 4. Instance-size map
 
-| Size | vCPU | RAM | 70% RAM (mem budget) | Disk | Notes |
-|---|---|---|---|---|---|
-| medium | 2 | 8 GiB | ~5.7 GiB | (confirm) | barely covers the ~7 GB foundry baseline - tight |
-| large | 4 | 16 GiB | ~11.5 GiB | (confirm) | comfortable for single-dataset fetch + replay |
-| **xlarge** | **8** | **31 GiB (MEASURED)** | ~22 GiB | **32 GB (MEASURED)** | headroom for large multi-symbol work |
-| 2xlarge | 16 | 62 GiB | ~44 GiB | (confirm) | multi-dataset / heavy replay |
+On AWS, where sandboxes run by default, a size is the EC2 `t3` type of the same name
+(datafye-accounts `InstanceSizes`: `"t3." + size`):
 
-Only **xlarge is measured** here (8 vCPU, 30.97 GiB RAM, 32 GB disk). medium/large/2xlarge
-RAM/vCPU follow the standard doubling ladder and **should be confirmed** against the real
-platform config; **disk per size is not confirmed** (xlarge = 32 GB observed). The docs
-state a hard minimum of **8 GB RAM / 20 GB disk** for any local foundry.
+| Size | AWS type | vCPU | RAM | 70% RAM (mem budget) | Disk | Use it for |
+|---|---|---|---|---|---|---|
+| medium | `t3.medium` | 2 | 4 GiB | ~2.8 GiB | 8 GiB OS + 32 GiB data | not a foundry: below the 8 GB minimum |
+| large | `t3.large` | 2 | 8 GiB | ~5.6 GiB | 8 GiB OS + 32 GiB data | the smallest size that holds a foundry; tight |
+| xlarge | `t3.xlarge` | 4 | 16 GiB | ~11 GiB | 8 GiB OS + 32 GiB data | a single-dataset fetch and replay |
+| **2xlarge** | `t3.2xlarge` | **8** | **32 GiB (31 GiB usable, MEASURED)** | ~22 GiB | **32 GB data (MEASURED)** | large multi-symbol, multi-dataset replay |
+
+Only **2xlarge is measured** here (8 vCPU, 30.97 GiB usable RAM, 32 GB disk); the other rows are
+AWS's t3 specifications. The disk does not come with the instance type: every AWS size has an
+8 GiB OS disk plus a 32 GiB data volume, which is resized on its own. A local foundry needs at
+least **8 GB RAM / 20 GB disk**, so **medium cannot run one**. New accounts start on large;
+older accounts may still be on medium.
+
+**Watch for this:** a single-dataset foundry idles at **~7 GB**, about 88% of a large box. So on large almost
+every fetch or replay is past the 70% budget, and the size that fits is **xlarge**.
+
+**Hetzner** maps the same names to other server types (EU `cx33`/`cx43`/`cx53`/`cx53`, US
+`cpx21`/`cpx31`/`cpx41`/`cpx51`), with the one disk the server type comes with, which cannot be
+grown. On any box, `nproc`, `free -m` and `df -h` beat this table.
 
 ---
 
@@ -224,32 +235,35 @@ assume a high-volume trading day; a quiet day uses less.
 **Example 1 - "Fetch AAPL, 1 day of trades."**
 - Disk = 1 x 1 x 300 MB = **300 MB**. Memory: trades stream -> peak ~1.3 GiB;
   peak_host ~= 7.0 + 0.1 = **7.1 GB**.
-- medium (8 GiB): 7.1 GB > 5.7 GB budget -> **resize to large**. large (16 GiB): 7.1 < 11.5 -> **fits**.
-- Verdict: **fits on large+; on medium, resize to large.**
+- medium (4 GiB): cannot hold the foundry at all. large (8 GiB): 7.1 GB > 5.6 GB budget ->
+  **resize to xlarge**. xlarge (16 GiB): 7.1 < 11 -> **fits**.
+- Verdict: **fits on xlarge+; on medium or large, resize to xlarge.**
 
 **Example 2 - "Fetch combined ticks for 10 liquid names, 1 day."**
 - One-day ticks buffer = 10 x 780 = **7800 MB >> 1300 MB -> WILL OOM, writes 0 data.**
 - Verdict: **do not run as-is.** Fetch trades and quotes **separately** (they stream), or
   split into >=6 fetches of <=1 high-vol symbol each. Disk if completed = ~7.8 GB (needs
-  >=13 GB free; fine on xlarge, check medium/large disk).
+  >=13 GB free on the data volume; the default 32 GiB volume holds it if it is not already full).
 
 **Example 3 - "Backfill 30 symbols x 5 days of combined ticks."**
-- Disk = 5 x 30 x 780 = **117,000 MB (117 GB)** -> exceeds every instance's disk.
+- Disk = 5 x 30 x 780 = **117,000 MB (117 GB)** -> far over the default 32 GiB data volume.
 - Per-day buffer = 30 x 780 = 23,400 MB -> **OOMs** too.
 - Verdict: **infeasible as one fetch.** Reduce scope (fewer symbols / OHLC instead of ticks),
-  and/or fetch per-symbol trades+quotes separately across days. If genuinely needed, this
-  is a disk-bound job requiring a much larger attached volume - escalate to resize disk.
+  and/or fetch per-symbol trades+quotes separately across days. If genuinely needed, grow the
+  **data volume** (it resizes independently of the instance) as well as splitting the fetch.
 
 **Example 4 - "Replay AAPL, 1 day (after fetching its ticks)."**
 - day_ticks_MB = 603 -> replay peak = 1800 + 0.8x603 = **~2280 MiB**;
   peak_host ~= 7.0 + (2.3 - 1.2) = **~8.1 GB**.
-- medium (8 GiB): 8.1 GB > 5.7 GB budget and ~= total RAM -> **OOM risk, resize to large**.
-- large (16 GiB): 8.1 < 11.5 -> **fits**.
-- Verdict: **resize to large for replay on medium; fits on large+.**
+- large (8 GiB): 8.1 GB > 5.6 GB budget and ~= total RAM -> **OOM risk, resize to xlarge**.
+- xlarge (16 GiB): 8.1 < 11 -> **fits**.
+- Verdict: **resize to xlarge for replay on large or medium; fits on xlarge+.**
 
 **Example 5 - "Fetch 30 symbols x 90 days of 1-minute OHLC."**
-- Disk = 90 x 30 x 0.16 = **~432 MB**. Memory: OHLC streams -> ~1.3 GiB.
-- Verdict: **fits on any size** (medium included).
+- Disk = 90 x 30 x 0.16 = **~432 MB**. Memory: OHLC streams -> ~1.3 GiB;
+  peak_host ~= **7.1 GB**, as in Example 1.
+- Verdict: **fits on xlarge+; on large it is over the 70% budget, so resize to xlarge.**
+  (The earlier "fits on any size" ignored the foundry's own ~7 GB.)
 
 ---
 
@@ -299,8 +313,9 @@ assume a high-volume trading day; a quiet day uses less.
   in query or body; **Synthetic requires it in the body**; **Crypto requires it in the
   query** (body rejects it). Safest: always put `dataset` in the query, and add it to the
   body only for Synthetic.
-- **Instance sizes:** only xlarge is measured. Confirm medium/large/2xlarge RAM and all
-  per-size disk figures against the platform before relying on section 4.
+- **Instance sizes:** only 2xlarge is measured. The other sizes are AWS's t3 specifications
+  (accounts maps a size to `t3.<size>`); the ~7 GB foundry baseline was measured on the 2xlarge
+  and has not been re-measured on a large.
 - **Multi-dataset foundries** raise the host baseline (~+2 GB per extra dataset) and were
   less stable to provision here; per-dataset foundries are cleaner.
 - **CSV tick footprint** is an estimate (no export endpoint); OHLC CSV is measured.
