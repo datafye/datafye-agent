@@ -53,7 +53,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Header, Request, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from claude_agent_sdk import (
     query, ClaudeAgentOptions, HookMatcher,
@@ -506,6 +506,10 @@ class HealthResponse(BaseModel):
     # state is starting|provisioning|restoring|ready|failed|absent, or "unknown"
     # when no state has been recorded yet.
     foundry: dict
+    # DAT-510: the credential-push check's mode and its verdict on the LAST push
+    # ({at, signed, reason, applied}; all null until a push arrives). Read this
+    # before flipping to enforce: `signed: false` means accounts is not signing yet.
+    credential_push: Optional[dict] = None
 
 
 class CredentialsUpdate(BaseModel):
@@ -561,7 +565,7 @@ def _credential_env_seed() -> dict:
 # The LLM metering gateway (DAT-295). A hosted box is told the gateway's URL in its
 # accounts-signed bootstrap token (claim `llm_gateway_url`) and its "Anthropic key"
 # is then a per-user gateway token. The URL is taken ONLY from that signed claim,
-# never from the unauthenticated /v1/credentials/update push: whoever sets it
+# never from a /v1/credentials/update push (signed only since DAT-510): whoever sets it
 # receives every conversation. The SDK subprocess and the direct sidecar calls
 # below all follow ANTHROPIC_BASE_URL, so setting it moves every model call.
 _DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
@@ -2878,6 +2882,7 @@ async def health():
         running_jobs=running_jobs,
         active_proxied_apps=warmth.active_work(),
         foundry=read_foundry_state(),
+        credential_push={"mode": CREDENTIAL_PUSH_AUTH, **_last_credential_push},
     )
 
 
@@ -3369,19 +3374,62 @@ class CredentialUpdate(BaseModel):
     value: str
 
 
+# Whether an unsigned or badly signed credential push is refused (DAT-510).
+#   report  -- every push is checked and the verdict logged and shown on /health,
+#              but the push is applied either way. The default until accounts
+#              signs every push on every deployment (Accounts 1.0.83).
+#   enforce -- a push that fails the check is refused (401; 503 when the accounts
+#              JWKS cannot be fetched) and nothing is written.
+# ⚠️ Enforcing against an accounts that does not sign refuses EVERY credential
+# push, the Anthropic key included. Flip the default only after 1.0.83 is live.
+CREDENTIAL_PUSH_AUTH_MODES = ("report", "enforce")
+# Unset OR EMPTY means the default: an empty line in agent.env is "not configured", not a typo.
+CREDENTIAL_PUSH_AUTH = (os.getenv("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH") or "").strip().lower() or "report"
+if CREDENTIAL_PUSH_AUTH not in CREDENTIAL_PUSH_AUTH_MODES:
+    # Fail closed: a typo in a security setting must not quietly mean "off".
+    logger.error(f"DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH={CREDENTIAL_PUSH_AUTH!r} is not one of "
+                 f"{CREDENTIAL_PUSH_AUTH_MODES}; enforcing")
+    CREDENTIAL_PUSH_AUTH = "enforce"
+
+# The verdict on the last push, for /health: one look tells whether accounts is
+# signing before anyone flips to enforce. Never carries the body or the token.
+_last_credential_push: dict = {"at": None, "signed": None, "reason": None, "applied": None}
+
+
 @app.post("/v1/credentials/update", status_code=204,
           dependencies=[Depends(require_bootstrapped)])
-async def push_credential(update: CredentialUpdate):
+async def push_credential(request: Request):
     """Push a single credential value from accounts.
 
-    No JWT required for v1 — the only effect is updating a cache value
-    (no privilege escalation), and the accounts -> agent direction is
-    constrained by the jump server's routing (only accounts can reach
-    this URL in production). Hardenable later by requiring an
-    accounts-signed JWT here too.
+    Reachable from the internet through the jump server, so the push must prove
+    it is accounts' (DAT-510): an accounts-signed `agent-credentials` token whose
+    `req_sha256` is the hash of this exact body. See auth.check_credential_push.
+
+    ⚠️ The body is read RAW and hashed before it is parsed, and is never logged
+    or echoed. That is also why this takes a Request rather than a model:
+    FastAPI's own 422 echoes the input, which here is a secret.
 
     The credentials store auto-persists on __setitem__, so this is a
     single dict assignment + an encrypted disk write."""
+    raw = await request.body()
+    verdict = auth.check_credential_push(request.headers.get("authorization"), raw)
+    enforcing = CREDENTIAL_PUSH_AUTH == "enforce"
+    _last_credential_push.update(at=int(time.time() * 1000), signed=verdict.ok,
+                                 reason=verdict.reason, applied=verdict.ok or not enforcing)
+    if not verdict.ok:
+        if enforcing:
+            logger.warning(f"Credential push REFUSED: {verdict.reason}")
+            raise HTTPException(
+                503 if verdict.unavailable else 401,
+                f"Credential push refused: {verdict.reason}",
+            )
+        logger.warning(f"Credential push NOT VERIFIED (report mode, applied anyway): {verdict.reason}")
+    try:
+        update = CredentialUpdate.model_validate_json(raw)
+    except ValidationError:
+        # Deliberately no detail: pydantic's errors quote the input.
+        raise HTTPException(422,
+                            "Credential push body must be {provider, value} strings")
     credentials[update.provider] = update.value
     logger.info(f"Credential pushed: {update.provider} (generation={credentials.generation()})")
     # The Anthropic key drives chat availability — re-sync it into the
