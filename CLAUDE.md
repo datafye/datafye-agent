@@ -105,6 +105,7 @@ datafye-agent/
 ├── tests/project_archive.py    # 84 unit checks over export/import — most of them the attacks the module must refuse
 ├── tests/project_archive_api.py # The same four routes against a REAL agent process (auth, ceilings, round-trip)
 ├── tests/credential_push.py    # DAT-510: signed credential pushes, report/enforce modes, against a REAL agent process
+├── tests/session_purpose.py    # DAT-511: only a session token passes require_self_jwt, every other purpose refused
 ├── requirements.txt # Python dependencies (incl. pyyaml for deployment-descriptor parsing)
 ├── Dockerfile       # Legacy (agent now runs natively, Docker used for Datafye env containers)
 ├── install/
@@ -1798,6 +1799,26 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
   `enforce` and mistyped. Report mode is shown APPLYING every failing push (unsigned, a rogue key,
   expired, the wrong body, the JWKS unreachable); enforce refuses every reason, the 503, a replay, and the secret absent from every response and the log. 52 of its
   checks fail on the code before this change.
+
+### Only a SESSION token acts as the user (DAT-511)
+
+`auth.require_self_jwt` guards every user-facing route. It now demands a session token:
+`purpose` absent or `"session"` (`_SESSION_PURPOSES`, mirroring accounts'
+`JwtService.isSessionToken`), and refuses anything else with **401 "Token is not a session token"**.
+
+- ⚠️ **It was a denylist that named only `mfa-pending`.** Accounts signs every token with one key and
+  one issuer, so a valid signature says only "accounts made this". Every other purpose passed as the
+  user, including the **90-day `deployment` token in this agent's own `os.environ`** (DAT-404), which
+  every tool the model runs can read, and MCP / OAuth-client tokens. An allowlist also refuses the
+  purposes accounts has not invented yet.
+- **`absent` stays allowed only until accounts stamps `purpose=session` on every session (DAT-512)**,
+  then both drop it. Datafye sessions carry no purpose today; N5 already requires `session` exactly.
+- Accounts' own calls to guarded routes (reconcile, export, conversation log, archive) use plain
+  `signToken`, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
+  own guards.
+- Tests: `tests/session_purpose.py` (every purpose through the real guard, signature stubbed) and
+  `tests/project_archive_api.py` (signed `deployment`/`mcp`/`agent-bootstrap` tokens refused on a real
+  route). Both fail on the old code.
 
 ### Export and import a project, and the user's memory (DAT-293/300)
 
