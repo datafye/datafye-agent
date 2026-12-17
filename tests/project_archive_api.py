@@ -165,6 +165,19 @@ try:
                    headers={"Authorization": "Bearer " + _token(sub="someone-else")})
     check("another user's token refused on import", r.status_code in (401, 403), r.status_code)
 
+    # DAT-511: accounts signs every token with one key, so a correctly-signed token for THIS user
+    # with a non-session purpose must not pass as the user. The deployment token sits in the
+    # agent's own environment, where every tool the model runs can read it.
+    print("== a signed NON-SESSION token for this user is refused (DAT-511) ==")
+    for purpose in ("deployment", "mcp", "agent-bootstrap"):
+        r = httpx.get(f"{base}/v1/conversations/x/export", timeout=10,
+                      headers={"Authorization": "Bearer " + _token(purpose=purpose)})
+        check(f"a {purpose} token refused on export", r.status_code == 401, r.status_code)
+    r = httpx.get(f"{base}/v1/conversations/x/export", timeout=10,
+                  headers={"Authorization": "Bearer " + _token(purpose="session")})
+    check("a purpose=session token is not refused as a non-session", r.status_code != 401,
+          r.status_code)
+
     print("== the ROUTE does not accept a traversal path at all ==")
     # ⚠️ READ THIS BEFORE TRUSTING IT. These all 404, and they 404 *with or without* the id guard in
     # project_archive: the path is normalised before routing, so `%2e%2e` never reaches the handler

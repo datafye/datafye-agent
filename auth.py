@@ -258,19 +258,43 @@ async def require_accounts_lifecycle_jwt(authorization: str | None = Header(defa
     return claims
 
 
+# The purposes a user session token may carry (DAT-511). Mirrors accounts'
+# JwtService.isSessionToken: purpose absent or "session". Absent stays only
+# until accounts stamps "session" on every session token (DAT-512); N5
+# requires "session" exactly.
+_SESSION_PURPOSES = (None, "session")
+
+
+def _require_session_token(claims: dict) -> None:
+    """Only a user session token may act as the user here (DAT-511).
+
+    An ALLOWLIST, not a denylist. Accounts signs every token it mints with the
+    same key and issuer, so the signature says only "accounts made this", not
+    "this is the user's session". The purposes it mints include a 90-day
+    deployment token that sits in this agent's own environment (readable by
+    every tool the model runs), MCP and OAuth-client tokens, and this box's own
+    bootstrap, lifecycle and credential-push tokens. A denylist that named only
+    ``mfa-pending`` let every one of those through as the user, and would have
+    let through every purpose accounts adds later.
+
+    ``mfa-pending`` falls out of this check too: it proves a password and
+    nothing else, and accounts redeems it only at its verify endpoints.
+    """
+    if claims.get("purpose") not in _SESSION_PURPOSES:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Token is not a session token",
+        )
+
+
 def _require_mfa_satisfied(claims: dict) -> None:
-    """A token accounts itself refuses must not be honoured here.
+    """A session accounts itself would not honour must not be honoured here.
 
-    Two states, both minted by accounts and both meaning "not a usable session":
-
-    * ``purpose=mfa-pending`` proves a password and nothing else. Accounts
-      rejects it on every endpoint; it is redeemable only at the accounts
-      verify endpoints, in exchange for a real session token.
     * ``mfa_verified=false`` is a session whose second-factor obligation is
       unmet. Accounts lets such a token reach its own enrolment endpoints and
       nothing else.
 
-    Neither is this agent's business to second-guess, but honouring one would
+    It is not this agent's business to second-guess, but honouring one would
     mean a token means different things depending on which service is asked --
     which is how a real gap gets introduced later, even though the blast radius
     here is only the user's own sandbox.
@@ -280,11 +304,6 @@ def _require_mfa_satisfied(claims: dict) -> None:
     token minted before MFA existed, and every token from an accounts deployment
     that does not issue the claim at all.
     """
-    if claims.get("purpose") == "mfa-pending":
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "Token is not a session token",
-        )
     if claims.get("mfa_verified") is False:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
@@ -306,5 +325,6 @@ async def require_self_jwt(authorization: str | None = Header(default=None)) -> 
     """
     claims = _decode_bearer(authorization)
     _require_subject_is_self(claims)
+    _require_session_token(claims)
     _require_mfa_satisfied(claims)
     return claims
