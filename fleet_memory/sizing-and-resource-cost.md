@@ -100,7 +100,7 @@ On AWS, where sandboxes run by default, a size is the EC2 `t3` type of the same 
 | Size | AWS type | vCPU | RAM | Budget (70%) | Use it for |
 |---|---|---|---|---|---|
 | medium | `t3.medium` | 2 | 4 GiB | ~2.8 GiB | not a foundry: below the 8 GB minimum |
-| large | `t3.large` | 2 | 8 GiB | ~5.6 GiB | the smallest size that holds a foundry; tight |
+| large | `t3.large` | 2 | 8 GiB | ~5.6 GiB | the smallest size that holds a foundry; before a fetch, check memory headroom or resize to xlarge |
 | xlarge | `t3.xlarge` | 4 | 16 GiB | ~11 GiB | a single-dataset fetch and replay |
 | 2xlarge | `t3.2xlarge` | 8 | 32 GiB | ~22 GiB | large multi-symbol, multi-dataset replay |
 
