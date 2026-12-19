@@ -80,7 +80,7 @@ _jwks_server = subprocess.Popen([sys.executable, "-m", "http.server", str(_jwks_
                                 cwd=_jwks_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _token(purpose=None, audience="datafye", sub=_USER, **extra):
+def _token(purpose="session", audience="datafye", sub=_USER, **extra):
     claims = {"sub": sub, "aud": audience, "iss": "nvx-accounts",
               "iat": int(time.time()), "exp": int(time.time()) + 900,
               "mfa_verified": True}
