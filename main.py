@@ -40,6 +40,7 @@ import re
 import logging
 import socket
 import asyncio
+import concurrent.futures
 import time
 import unicodedata
 import uuid
@@ -469,46 +470,62 @@ class ChatRequest(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Response model for health endpoint."""
+    """Response model for health endpoint.
+
+    PUBLIC (anyone, DAT-554): status, bootstrapped, agent_identity_refused,
+    agent_version, detail. Accounts' readiness wait and bootstrap decision and the
+    workspace's readiness gate read these before any token can verify, and none
+    describes the user.
+
+    DETAIL: everything else, only for accounts' agent-health token, the user's
+    session or the box's local token (auth.health_token_ok, auth.local_token_ok).
+    None = withheld, and dropped from the body (response_model_exclude_none), so a
+    withheld field is never read as 0 or false. Same shape as the N5 agents
+    (RUMI-604), so accounts reads both forks one way.
+    """
     status: str
     bootstrapped: bool              # False until the accounts bootstrap push lands
     # accounts refused the agent identity this agent sends beside the user's session: accounts' poll re-pushes the
     # bootstrap, which carries a fresh one (holds slice 3). Absent on an older agent, which reads as false.
     agent_identity_refused: bool = False
-    configured: bool                # an Anthropic key is set (any non-"missing" status)
-    anthropic_key_status: str       # missing | ok | invalid | unvalidated
-    workspace: str
-    docs_available: bool
-    cli_available: bool
-    api_mcp_available: bool
     # The installed agent version, so an operator can see which build a box is
     # actually running without SSH. Read once at import (see AGENT_VERSION) --
     # /health may only ever report things that cost no more than reading a
-    # variable. None on a build that predates this field, which is itself the
-    # answer: that box has not taken an upgrade since it shipped.
+    # variable. Absent on a build that predates this field (or with no BOM),
+    # which is itself the answer: that box has not taken an upgrade since it shipped.
     agent_version: Optional[str] = None
-    credentials: dict[str, bool]
-    username: Optional[str] = None              # None until bootstrapped
-    credentials_generation: Optional[str] = None  # None until bootstrapped
+    # True only when the body carries the detail below. Accounts treats a body
+    # with detail false as "unknown": no idle stop, no busy verdict, no
+    # credentials re-push on that poll. An agent older than DAT-554 sends no
+    # `detail` field and the full body to anyone.
+    detail: bool = False
+    configured: Optional[bool] = None                # an Anthropic key is set (any non-"missing" status)
+    anthropic_key_status: Optional[str] = None       # missing | ok | invalid | unvalidated
+    workspace: Optional[str] = None
+    docs_available: Optional[bool] = None
+    cli_available: Optional[bool] = None
+    api_mcp_available: Optional[bool] = None
+    credentials: Optional[dict[str, bool]] = None
+    username: Optional[str] = None                   # absent until bootstrapped
+    credentials_generation: Optional[str] = None     # absent until bootstrapped
     # Idle signals consumed by accounts' poll loop (Chunk 4):
-    last_chat_activity_at: int      # epoch ms; 0 if no chat yet
-    running_jobs: int               # count of in-flight chat streams
+    last_chat_activity_at: Optional[int] = None      # epoch ms; 0 if no chat yet
+    running_jobs: Optional[int] = None               # count of in-flight chat streams
     # Work in flight that must not be interrupted, as self-describing labels
     # (e.g. env:data-flowing, env:provision). Accounts treats a NON-EMPTY list
     # as busy in both the pre-stop re-check and the admin countdown, so this is
     # what stops a box being stopped mid-provision. Empty means idle. The field
     # name predates the meaning (DAT-184 filled a hook that had always sent []).
-    active_proxied_apps: list[str]
+    active_proxied_apps: Optional[list[str]] = None
     # Foundry readiness, read from the state file the CLI and the boot service
     # write: {state, since, operation, intended, error, reason}. "Running" (this
     # process answering) says nothing about whether the box can do work, which is
     # how a request once landed on a box three minutes into its first provision.
     # state is starting|provisioning|restoring|ready|failed|absent, or "unknown"
     # when no state has been recorded yet.
-    foundry: dict
+    foundry: Optional[dict] = None
     # DAT-510: the credential-push check's mode and its verdict on the LAST push
-    # ({at, signed, reason, applied}; all null until a push arrives). Read this
-    # before flipping to enforce: `signed: false` means accounts is not signing yet.
+    # ({at, signed, reason, applied}; all null until a push arrives).
     credential_push: Optional[dict] = None
 
 
@@ -2847,15 +2864,68 @@ app.include_router(broker.router, dependencies=[Depends(require_bootstrapped)])
 
 # -- Endpoints -----------------------------------------------------
 
-@app.get("/health", response_model=HealthResponse)
-async def health():
-    """Health check. Always available — including before bootstrap, so the
-    accounts poll loop can read `bootstrapped` and decide whether to push."""
+# accounts' and the session's token checks, off the event loop and capped
+# (DAT-554, as N5's RUMI-604). A JWKS refetch is a blocking urllib call of up to
+# 30 s when accounts is slow or unreachable, and anyone can send a Bearer header,
+# so: its own small executor (never the shared default pool other blocking work
+# uses) and a cap on checks in flight. A caller that finds the cap full gets
+# liveness only, at once; accounts simply retries on its next poll.
+_HEALTH_CHECK_MAX = 4
+_health_check_executor = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_HEALTH_CHECK_MAX, thread_name_prefix="health-token")
+_health_checks_in_flight = 0
+
+
+async def _health_token_check(authorization: str) -> bool:
+    global _health_checks_in_flight
+    allowed = False
+    if _health_checks_in_flight < _HEALTH_CHECK_MAX:
+        _health_checks_in_flight += 1
+        try:
+            allowed = await asyncio.get_running_loop().run_in_executor(
+                _health_check_executor, auth.health_token_ok, authorization)
+        finally:
+            _health_checks_in_flight -= 1
+    else:
+        logger.debug("/health token check skipped: %d checks already in flight", _HEALTH_CHECK_MAX)
+    return allowed
+
+
+async def _may_see_box_status(authorization: Optional[str], local_token: Optional[str]) -> bool:
+    """The full /health body and /v1/bom: accounts' agent-health token, the
+    user's session, the box's local token, or the recovery switch (auth.py).
+    The cheap checks first and on the loop (the switch is a stat, the local token
+    a small file read), so the upgrade checks never queue behind a JWT check."""
+    allowed = auth.health_detail_public() or auth.local_token_ok(local_token)
+    if not allowed and authorization:
+        allowed = await _health_token_check(authorization)
+    return allowed
+
+
+@app.get("/health", response_model=HealthResponse, response_model_exclude_none=True)
+async def health(authorization: Optional[str] = Header(default=None),
+                 x_agent_local_token: Optional[str] = Header(default=None)):
+    """Health check. Always available, including before bootstrap, so the
+    accounts poll loop can read `bootstrapped` and decide whether to push.
+
+    Liveness for anyone; the detail only for a caller `_may_see_box_status`
+    admits (DAT-554). Never 401: readiness polls must keep working before
+    bootstrap and while accounts is unreachable, and a token problem shows as
+    `detail: false`, which accounts reads as "unknown", never as idle."""
     import shutil
+    response = HealthResponse(
+        status="healthy",
+        bootstrapped=_bootstrapped,
+        agent_identity_refused=auth.identity_refused(),
+        agent_version=AGENT_VERSION,
+    )
+    if not await _may_see_box_status(authorization, x_agent_local_token):
+        return response
     creds = credentials  # None until bootstrapped
     return HealthResponse(
         status="healthy",
         bootstrapped=_bootstrapped,
+        detail=True,
         # accounts refused this agent's identity: its poll re-pushes the bootstrap, which carries a fresh one
         agent_identity_refused=auth.identity_refused(),
         configured=(anthropic_key_status != "missing"),
@@ -2916,11 +2986,14 @@ AGENT_VERSION = _read_agent_version()
 
 
 @app.get("/v1/bom")
-async def bom():
+async def bom(authorization: Optional[str] = Header(default=None),
+              x_agent_local_token: Optional[str] = Header(default=None)):
     """Dependency bill-of-materials — the Datafye version this agent is built
     against. Datafye versions all components (platform, samples, CLI, docs)
-    together, so it's a single version. Unauthenticated like /health (version
-    numbers aren't sensitive); rendered on the Yukti agent surface.
+    together, so it's a single version. Rendered on the Yukti agent surface.
+    Since DAT-554 it answers only the callers /health gives its detail to (the
+    user's session, accounts' agent-health token, the box's local token): exact
+    versions help anyone on the internet fingerprint the box.
 
     Also reports the Claude Code CLI actually running turns (DAT-215). It
     belongs here rather than on /health because it is a dependency fact, not a
@@ -2929,6 +3002,9 @@ async def bom():
     anything that ever costs more than reading a variable."""
     # In a worker thread: the first probe forks a ~300 MB binary (up to a minute on a cold volume),
     # and run inline it would stall every turn streaming on this event loop meanwhile.
+    if not await _may_see_box_status(authorization, x_agent_local_token):
+        # DAT-554: exact versions help anyone fingerprint the box. Same callers as /health's full body.
+        raise HTTPException(status_code=401, detail="Sign in to read this box's versions")
     harness_info = await asyncio.to_thread(harness.describe)
     try:
         with open(BOM_PATH) as f:
