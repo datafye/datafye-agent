@@ -107,6 +107,7 @@ datafye-agent/
 ├── tests/first_turn_warmup.py  # DAT-47: the initialize timeout, the harness warm-up, the retry message
 ├── tests/credential_push.py    # DAT-510: signed credential pushes, report/enforce modes, against a REAL agent process
 ├── tests/session_purpose.py    # DAT-511: only a session token passes require_self_jwt, every other purpose refused
+├── tests/health_detail.py      # DAT-554: anonymous /health is liveness only; the detail and /v1/bom need accounts' agent-health token, the session or the local token
 ├── requirements.txt # Python dependencies (incl. pyyaml for deployment-descriptor parsing)
 ├── Dockerfile       # Legacy (agent now runs natively, Docker used for Datafye env containers)
 ├── install/
@@ -719,6 +720,65 @@ the warm-up log line on a freshly provisioned box and on a woken one is what con
 `tests/first_turn_warmup.py` covers the default and overrides, that the installed SDK still reads the
 variable (an SDK upgrade that renamed it would silently restore the 60 s), the warm-up, and the message.
 
+### Who may read /health in full (DAT-554)
+
+`/health` and `/v1/bom` are reachable from the internet: the jump routes `<username>.app.datafye.io` to
+the agent. The full `/health` body said who the user is, which credentials are set, when they last
+worked, and the deployment descriptor's symbols, broker and mode; during the DAT-553 incident it also
+told a prober what a credential push had changed. Now the anonymous body is **liveness only**, and the
+detail goes to exactly three callers. The same contract as the N5 support agent's RUMI-604, ported so
+accounts reads both forks one way:
+
+1. **Accounts**, which signs every body-reading poll with an RS256 **`agent-health`** token
+   (Datafye Accounts' port of N5's SUT-360): `purpose == "agent-health"` exactly, `sub` and `user_id`
+   = the box's user, `aud` `"yukti"` or a list holding it, `exp - iat <= 120 s`, 30 s skew.
+   **Not single-use**: accounts reuses one token for its life, so a jti cache would refuse its own
+   retries. The purpose passes nowhere else, since the push and session checks are allow-lists
+   (`tests/health_detail.py` proves both).
+2. **The user's own session** (the `require_self_jwt` checks: this box's `sub`, a session purpose, MFA
+   satisfied). A Datafye addition: the workspace's deployment panel reads the `foundry` block
+   (DAT-234) and the About box reads the BOM. The N5 agents have no such reader.
+3. **The box's root-run upgrade checks** (`upgrade-check.sh` and the `install.sh` guard), via
+   `X-Agent-Local-Token`. The token is made **fresh at every agent start** by a root
+   `ExecStartPre=-+/usr/local/sbin/datafye-agent-health-token` (the `-`: a failed step never stops the
+   agent, the checks then wait; the helper is root-owned and never under the agent-owned install dir,
+   or a turn could rewrite a script root runs) into `/etc/datafye-agent/health-local.token` (0600
+   root). The agent reads only its SHA-256 (`health-local.sha256`, 0644), so a turn, which runs as
+   `datafye`, can read the hash and never the token. The scripts pass it through a process
+   substitution, never argv. `--ami-cleanup` deletes both files, or the bake's token would be one
+   secret on every box.
+
+- ⚠️ **No loopback-IP check.** The first draft trusted a direct `127.0.0.1` caller. A proxy on the box
+  (standalone nginx, or an app the model built and serves on a preview port) connects from loopback,
+  so every caller it relays would look local. The local token is what proves "this box".
+- ⚠️ **A body without the detail is UNKNOWN, never idle.** Both upgrade checks treat `detail: false`
+  (or an unparseable body) as "wait": a missing `running_jobs` read as 0 would restart the agent
+  mid-turn. They give the **same** answer for every body, or the box would fetch `install.sh` every
+  minute and never upgrade (`tests/health_detail.py` runs both scripts' Python on the same bodies).
+  An agent older than DAT-554 sends no `detail` field and the full body to anyone, and is still read.
+- ⚠️ **Accounts must ship its half BEFORE an agent with this change runs.** Accounts reads a missing
+  `last_chat_activity_at`/`running_jobs` as idle (it would stop the box) and a missing
+  `credentials_generation` as drift (a re-push on every poll). Its port of SUT-360 sends the token and
+  reads `detail: false` as "activity not shared": no idle stop, no busy verdict, no re-push. An older
+  agent ignores the header, so accounts can ship first. Agreed with df-accounts-developer 2026-12-19.
+- **The recovery switch is the root-owned file `/etc/datafye-agent/health-detail-public`**: while it
+  exists everyone gets the full body (a stat per request, no restart). ⚠️ **Never an `agent.env`
+  variable**: `agent.env` belongs to the agent's user, so a prompted turn could switch the detail back
+  on, and an installer carrying it across upgrades would make that permanent (the N5 port's second
+  review). The installer never creates it; `--ami-cleanup` deletes it.
+- **The cheap checks run on the event loop** (the switch is a stat, the local token a small file read),
+  so the upgrade checks never queue behind anything. **The JWT check runs off the loop, capped**: its
+  own 4-thread executor and at most 4 checks in flight; a caller that finds the cap full gets liveness
+  at once. A JWKS refetch is a blocking urllib call of up to 30 s and anyone can send a Bearer header:
+  on the loop it would freeze every streaming turn, and in a shared pool it could make the root checks'
+  5 s curl time out, which they would read as "unreachable, proceed".
+- It catches **every** exception as a last resort (PyJWKClient wraps only URLError/TimeoutError; a
+  reset mid-body would otherwise 500 the liveness probe). Logging is quiet on the public port: INFO
+  only when accounts' own `agent-health` token fails (a misconfiguration); junk and any other token are
+  DEBUG; a missing hash file warns once.
+- `tests/health_detail.py` (182 checks, 56 of them fail on main before this change) proves every refusal
+  by the detail keys being **absent** from the real body, and every acceptance by their presence.
+
 ### `/health` now says which agent build the box is running
 
 `GET /health` carries **`agent_version`**, read from the `agent_version` key of the
@@ -1152,8 +1212,8 @@ that grows has to be the volume the data is on.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/health` | GET | Health check — `bootstrapped`, `anthropic_key_status`, credential status, idle signals, **`agent_version`** (which build is on this box; read once at import from the installer's `bom.json`), and `foundry` (derived environment readiness — **`env_type`**: `foundry`/`trading`/`null`, DAT-217, plus the descriptor's `symbols`/`broker`/`mode`, DAT-233). Since DAT-234 this is **the** source of deployment state for the workspace, which polls it rather than being pushed events. Always available, including before bootstrap |
-| `/v1/bom` | GET | Dependency bill-of-materials — the single Datafye version this agent is built against (platform/samples/CLI/docs share one version). Reads `bom.json`; also carries the **`harness`** block from `harness.py` (which Claude Code CLI actually runs turns, DAT-215). Unauthenticated like `/health`; rendered on the Yukti agent surface |
+| `/health` | GET | **Public liveness, gated detail (DAT-554).** Anyone gets `{status, bootstrapped, agent_identity_refused, agent_version, detail: false}` and nothing else, never a 401 (accounts' readiness wait and bootstrap decision and the workspace's readiness gate need it before any token can verify). The **detail** (`detail: true` plus `anthropic_key_status`, credential status, `username`, `credentials_generation`, idle signals, `foundry` with **`env_type`** (DAT-217) and the descriptor's `symbols`/`broker`/`mode` (DAT-233), `credential_push`) goes only to accounts' **agent-health** token, the user's **session**, or the box's **local token**. A withheld field is **absent**, never 0 or false. Since DAT-234 this is **the** source of deployment state for the workspace, which polls it with the session. See *Who may read /health in full* |
+| `/v1/bom` | GET | Dependency bill-of-materials — the single Datafye version this agent is built against (platform/samples/CLI/docs share one version). Reads `bom.json`; also carries the **`harness`** block from `harness.py` (which Claude Code CLI actually runs turns, DAT-215). **401 except for the callers `/health` gives its detail to** (DAT-554: exact versions help anyone fingerprint the box); rendered on the Yukti agent surface, which sends the session |
 | `/bootstrap` | POST | Accounts-only. Bootstrap the agent's identity + credentials-store key from an accounts-signed JWT (`Authorization: Bearer`, `purpose=agent-bootstrap`). Idempotent for the same user; 409 on rebind |
 | `/v1/chat` | POST | SSE streaming chat with agent. JWT-protected; 503 if no Anthropic key, 502 if invalid |
 | `/v1/credentials` | POST | REMOVED — returns 410 Gone; credential writes go through the accounts service |

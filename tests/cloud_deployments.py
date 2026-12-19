@@ -309,9 +309,9 @@ async def main():
     # /health says not bootstrapped while accounts refuses the identity, so accounts re-pushes one (DAT-498 slice 3)
     agent._bootstrapped = True
     auth.set_agent_identity("id-1")
-    check((await agent.health()).agent_identity_refused is False, "identity accepted")
+    check((await agent.health(authorization=None, x_agent_local_token=None)).agent_identity_refused is False, "identity accepted")
     auth._IDENTITY_REFUSED = True
-    h = await agent.health()
+    h = await agent.health(authorization=None, x_agent_local_token=None)
     check(h.bootstrapped is True and h.agent_identity_refused is True,
           "a refused identity is reported on its own; bootstrapped stays true (chat still works)")
     auth.set_agent_identity(None)
