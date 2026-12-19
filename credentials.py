@@ -57,6 +57,41 @@ DEFAULT_PATH = Path(
     )
 )
 
+# The only credential names a push may write: exactly the providers accounts
+# knows (datafye-accounts Providers.ACCESSORS), which is everything it ever
+# pushes. Before this, a push could store ANY name; the 2026-12-17 attack on
+# u6 (DAT-553) wrote four probe names that nothing could remove afterwards.
+# A new provider is added here AND in accounts, in the same release.
+PROVIDERS = frozenset({
+    "anthropic_api_key",
+    "massive_api_key",
+    "palpha_api_key",
+    "hwai_api_key",
+    "connecttrade_client_id",
+    "connecttrade_client_secret",
+    "connecttrade_user_id",
+    "connecttrade_user_secret",
+    "github_user",
+    "github_token",
+})
+
+
+def drop_unknown(store: dict) -> list[str]:
+    """Remove every stored name that is not one of PROVIDERS, and return the
+    names removed (never their values). One write for the lot.
+
+    Run once per bootstrap, so a box that took junk names before pushes were
+    restricted is cleaned by its first boot on this build, with nobody
+    needing the store's key (it exists only in memory, from the bootstrap)."""
+    unknown = sorted(k for k in store if k not in PROVIDERS)
+    if unknown:
+        for k in unknown:
+            dict.__delitem__(store, k)
+        if isinstance(store, CredentialsStore):
+            store._save()
+    return unknown
+
+
 # Path of the pre-existing ConnectTrade user-cred file we migrate FROM on first
 # load (one-shot, then deleted). Kept as a separate constant so the migration
 # is easy to remove later.

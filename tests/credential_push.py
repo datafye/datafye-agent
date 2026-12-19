@@ -31,6 +31,7 @@ try:
     import httpx
     import jwt as pyjwt
     from cryptography.fernet import Fernet
+    import msgpack
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 except ImportError as e:                                  # pragma: no cover
@@ -113,10 +114,16 @@ def _push_token(body, **override):
 class Agent:
     """One agent process with its own state dir, JWKS server and push-auth mode."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, seed=None, name=None):
         self.mode = mode if mode else "empty"
-        self.dir = _TMP / (mode if mode else ("empty" if mode == "" else "default"))
+        self.dir = _TMP / (name or mode or ("empty" if mode == "" else "default"))
         self.dir.mkdir()
+        self.key = Fernet.generate_key()
+        self.store = self.dir / "state" / "credentials.bin"
+        if seed:
+            # A store written BEFORE this build, holding whatever pushes it took then.
+            self.store.parent.mkdir(parents=True)
+            self.store.write_bytes(Fernet(self.key).encrypt(msgpack.packb(seed, use_bin_type=True)))
         self.jwks_port = _free_port()
         self.jwks = subprocess.Popen([sys.executable, "-m", "http.server", str(self.jwks_port)],
                                      cwd=_jwks_dir, stdout=subprocess.DEVNULL,
@@ -160,7 +167,7 @@ class Agent:
         now = int(time.time())
         token = _sign({"sub": _USER, "user_id": _USER, "iss": _ISSUER, "iat": now,
                        "exp": now + 900, "purpose": "agent-bootstrap",
-                       "creds_key": Fernet.generate_key().decode()})
+                       "creds_key": self.key.decode()})
         return httpx.post(f"{self.base}/bootstrap", timeout=20,
                           headers={"Authorization": "Bearer " + token}).status_code
 
@@ -179,6 +186,10 @@ class Agent:
                       headers={"Authorization": "Bearer " + _session()})
         return r.json().get(field)
 
+    def stored_names(self):
+        """The names in the store on disk, read with the key this test handed the agent."""
+        return set(msgpack.unpackb(Fernet(self.key).decrypt(self.store.read_bytes()), raw=False))
+
     def last_push(self):
         return httpx.get(f"{self.base}/health", timeout=12).json().get("credential_push") or {}
 
@@ -195,9 +206,8 @@ class Agent:
 
 
 def run_report():
-    print("== report mode (the variable UNSET): every push applied, every verdict visible ==")
-    # Unset is the case that matters: it is what every box upgraded into this build runs.
-    a = Agent(None)
+    print("== report mode (set explicitly): every push applied, every verdict visible ==")
+    a = Agent("report")
     try:
         if not (a.up() and a.bootstrap() in (200, 204)):
             check("[report] agent up and bootstrapped", False)
@@ -240,6 +250,14 @@ def run_report():
         check("[report] ...and lands", a.configured("massive") is True)
         lp = a.last_push()
         check("[report] /health: last push signed", lp.get("signed") is True, lp)
+
+        junk = json.dumps({"provider": "__pentest_probe__", "value": f"{_SECRET}3"}).encode()
+        r = a.push(junk)
+        check("[report] a provider accounts never pushes is refused even here (422)",
+              r.status_code == 422, r.status_code)
+        check("[report] ...the name is not echoed", "__pentest_probe__" not in r.text, r.text[:200])
+        check("[report] ...and it is not stored", "__pentest_probe__" not in a.stored_names(),
+              a.stored_names())
 
         # Accounts' JWKS unreachable: the agent cannot even look, and still applies the push.
         # The cached kid would not fetch, so a fresh kid is what makes it go and try.
@@ -327,6 +345,25 @@ def run_enforce():
         check("[enforce] a signed but malformed body is 422", r.status_code == 422, r.status_code)
         check("[enforce] none of that was written", a.configured("hwai") is False)
 
+        junk = json.dumps({"provider": "pentest_probe", "value": f"{_SECRET}31"}).encode()
+        r = a.push(junk, _push_token(junk))
+        check("[enforce] a SIGNED push of a provider accounts never pushes is 422",
+              r.status_code == 422, r.status_code)
+        check("[enforce] ...not stored", "pentest_probe" not in a.stored_names(), a.stored_names())
+        check("[enforce] ...and /health says not applied", a.last_push().get("applied") is False,
+              a.last_push())
+
+        gone = json.dumps({"provider": "massive_api_key", "value": ""}).encode()
+        r = a.push(gone)
+        check("[enforce] an UNSIGNED delete is refused (401)", r.status_code == 401, r.status_code)
+        check("[enforce] ...and the credential is still there", a.configured("massive") is True)
+        r = a.push(gone, _push_token(gone))
+        check("[enforce] accounts' delete (a signed empty value) is applied (204)",
+              r.status_code == 204, r.status_code)
+        check("[enforce] ...the credential is no longer configured", a.configured("massive") is False)
+        check("[enforce] ...and its name is gone from the store, not kept as \"\"",
+              "massive_api_key" not in a.stored_names(), a.stored_names())
+
         print("== enforce, with the accounts JWKS unreachable ==")
         a.jwks.terminate()
         a.jwks.wait(timeout=10)
@@ -340,16 +377,66 @@ def run_enforce():
         a.stop()
 
 
+def run_default():
+    print("== the variable UNSET means enforce: what every box upgraded into this build runs ==")
+    a = Agent(None)
+    try:
+        if not (a.up() and a.bootstrap() in (200, 204)):
+            check("[default] agent up and bootstrapped", False)
+            return
+        check("[default] /health says enforce", a.last_push().get("mode") == "enforce", a.last_push())
+        r = a.push(_body("hwai_api_key", 70))
+        check("[default] an unsigned push is refused (401)", r.status_code == 401, r.status_code)
+        check("[default] ...and not written", a.configured("hwai") is False)
+        body = _body("hwai_api_key", 71)
+        r = a.push(body, _push_token(body))
+        check("[default] accounts' signed push is applied (204)", r.status_code == 204, r.status_code)
+    finally:
+        a.stop()
+
+
 def run_empty():
-    print("== set but EMPTY means the default (report) ==")
+    print("== set but EMPTY means the default (enforce) ==")
     a = Agent("")
     try:
         if not (a.up() and a.bootstrap() in (200, 204)):
             check("[empty] agent up and bootstrapped", False)
             return
-        check("[empty] /health says report", a.last_push().get("mode") == "report", a.last_push())
+        check("[empty] /health says enforce", a.last_push().get("mode") == "enforce", a.last_push())
         r = a.push(_body("hwai_api_key", 60))
-        check("[empty] an unsigned push is applied (204)", r.status_code == 204, r.status_code)
+        check("[empty] an unsigned push is refused (401)", r.status_code == 401, r.status_code)
+    finally:
+        a.stop()
+
+
+def run_cleanup():
+    print("== a store that took junk before this build is cleaned at bootstrap (the u6 case) ==")
+    seed = {"__pentest_probe__": "x", "test_probe_nonexistent": "x", "pentest_probe": "x",
+            "pentest_probe_2": "x", "github_user": "attacker", "github_token": f"{_SECRET}gh",
+            "hwai_api_key": f"{_SECRET}hw"}
+    a = Agent(None, seed=seed, name="cleanup")
+    try:
+        if not (a.up() and a.bootstrap() in (200, 204)):
+            check("[cleanup] agent up and bootstrapped", False)
+            return
+        names = a.stored_names()
+        check("[cleanup] every name accounts never pushes is gone",
+              not names & {"__pentest_probe__", "test_probe_nonexistent", "pentest_probe",
+                           "pentest_probe_2"}, names)
+        check("[cleanup] real providers are kept", {"github_user", "github_token",
+                                                    "hwai_api_key"} <= names, names)
+        log = a.log.read_text()
+        check("[cleanup] the log names what was removed", "Removed 4 stored credential name(s)" in log
+              and "pentest_probe_2" in log, log[-1500:])
+        check("[cleanup] GitHub is configured before the delete", a.configured("github_personal") is True)
+        for provider in ("github_token", "github_user"):
+            gone = json.dumps({"provider": provider, "value": ""}).encode()
+            r = a.push(gone, _push_token(gone))
+            check(f"[cleanup] accounts' delete of {provider} is applied (204)", r.status_code == 204,
+                  r.status_code)
+        check("[cleanup] GitHub is no longer configured", a.configured("github_personal") is False)
+        check("[cleanup] ...and neither name is left in the store",
+              not a.stored_names() & {"github_user", "github_token"}, a.stored_names())
     finally:
         a.stop()
 
@@ -370,10 +457,12 @@ def run_typo():
 
 
 try:
+    run_default()
     run_report()
     run_enforce()
     run_empty()
     run_typo()
+    run_cleanup()
 finally:
     shutil.rmtree(_TMP, ignore_errors=True)
 

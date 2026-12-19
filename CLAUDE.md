@@ -1157,7 +1157,7 @@ that grows has to be the volume the data is on.
 | `/bootstrap` | POST | Accounts-only. Bootstrap the agent's identity + credentials-store key from an accounts-signed JWT (`Authorization: Bearer`, `purpose=agent-bootstrap`). Idempotent for the same user; 409 on rebind |
 | `/v1/chat` | POST | SSE streaming chat with agent. JWT-protected; 503 if no Anthropic key, 502 if invalid |
 | `/v1/credentials` | POST | REMOVED — returns 410 Gone; credential writes go through the accounts service |
-| `/v1/credentials/update` | POST | Accounts-only. Push a single credential `{provider, value}` into the encrypted store; 204. Signed by accounts since DAT-510 (`agent-credentials` token bound to the body); refused only in `enforce` mode, see *Credential pushes are signed* |
+| `/v1/credentials/update` | POST | Accounts-only. Push a single credential `{provider, value}` into the encrypted store; 204. Signed by accounts since DAT-510 (`agent-credentials` token bound to the body), refused unless signed (`enforce`, the default); only accounts' providers; an empty value removes the credential. See *Credential pushes are signed* |
 | `/v1/activity` | POST | Presence heartbeat from the SPA (DAT-169). Advances `last_chat_activity_at` without running a chat turn, so a user who is *reading* still counts as present. JWT-protected, self-scoped, one assignment and no I/O. 204 |
 | `/v1/foundry/intent` | POST | Accounts-only, `agent-lifecycle`-token-gated. Record the foundry intent accounts has decided (`{intended, source}`); written to the on-disk replica the boot service reads. Errors are reported rather than swallowed — a push that did not land must not look like one that did |
 | `/v1/foundry/stop` | POST | Accounts-only, `agent-lifecycle`-token-gated. Bring the foundry down cleanly before the box is powered off (DAT-125). Returns `{status, detail}` where status is `stopped`/`absent`/`busy`/`failed` — `busy` tells accounts to ABORT the instance stop |
@@ -1512,7 +1512,7 @@ because none of them ran.
 | `DATAFYE_AGENT_MAX_IMPORT_MB` | `512` | Ceiling on an uploaded archive (DAT-293). Enforced by `main._read_capped_body` **while the bytes arrive**, and again in `project_archive` for a direct caller |
 | `DATAFYE_AGENT_MAX_EXPANDED_MB` | `2048` | Ceiling on what an archive expands to, checked entry by entry during extraction — the compressed size bounds nothing on its own (a zip bomb is small) |
 | `DATAFYE_AGENT_MAX_EXPORT_MB` | `1024` | Ceiling on what an export may carry. The memory export **measured this and then never looked at it**, so an oversized tree was archived anyway and failed further down the line as an unexplained `unavailable` |
-| `DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH` | `report` | DAT-510. `report`: check every credential push, log and show the verdict on `/health`, apply it anyway. `enforce`: refuse a push that fails (401; 503 when the JWKS is unreachable). **Unset or empty means `report`**; any other value is read as `enforce`. The installer never writes it, so an upgraded box runs the default. ⚠️ Enforcing before accounts signs (Accounts 1.0.83) refuses EVERY credential push, the Anthropic key included |
+| `DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH` | `enforce` | DAT-510. `enforce`: refuse a credential push that fails the check (401; 503 when the JWKS is unreachable). `report`: check every push, log and show the verdict on `/health`, apply it anyway; only for an accounts older than 1.0.83. **Unset, empty or any other value means `enforce`.** The installer never writes it, so an upgraded box runs the default |
 | `DATAFYE_AGENT_JWT_LEEWAY_SECONDS` | `60` | Clock-skew tolerance applied to time-based JWT claims (iat/nbf/exp) when verifying accounts-signed tokens — avoids "token not yet valid (iat)" failures from clock drift |
 | `DATAFYE_UPGRADE_INACTIVITY_WINDOW` | `120` | Auto-upgrade idle gate (seconds). `upgrade-check.sh` proceeds only when `now - last_chat_activity_at >= this` (plus `running_jobs==0` and `active_proxied_apps==[]`); otherwise it defers to the next tick. See *Auto-upgrade never restarts mid-turn* |
 | `DATAFYE_UPGRADE_JITTER_SECONDS` | `60` | Random pre-download sleep in `upgrade-check.sh` to spread fleet load on `downloads.n5corp.com` (single origin/no CDN) |
@@ -1817,19 +1817,36 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
   is recorded only after every other check passes, so a forged token cannot burn a real one's.
 - ⚠️ **The body is never logged or echoed.** The handler takes a `Request`, not a model, because
   FastAPI's own 422 quotes the input; a bad body gets a fixed 422 message instead.
-- **`DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH`**: `report` (the default for now) applies every push and
-  logs the verdict; `enforce` refuses with 401, or **503 when the JWKS cannot be fetched** (we could
-  not look, which is not a bad token). Unset or empty means `report`; a mistyped value enforces: a
-  typo in a security setting must not mean "off".
-- **`/health` → `credential_push`**: `{mode, at, signed, reason, applied}` for the LAST push. Read it
-  on a real box before the default moves to `enforce`: `signed: true` is accounts signing.
-- ⚠️ **Flip the default to `enforce` only after 1.0.83 is live on accounts.datafye.io**, in a later
-  agent release (df-release-manager decides when). Enforcing against an accounts that does not sign
-  refuses every credential push.
-- Tests: `tests/credential_push.py`, real agent processes with the setting unset (report), empty,
-  `enforce` and mistyped. Report mode is shown APPLYING every failing push (unsigned, a rogue key,
-  expired, the wrong body, the JWKS unreachable); enforce refuses every reason, the 503, a replay, and the secret absent from every response and the log. 52 of its
-  checks fail on the code before this change.
+- **`DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH`**: **`enforce` is the default** and refuses with 401, or
+  **503 when the JWKS cannot be fetched** (we could not look, which is not a bad token). `report`
+  applies every push and logs the verdict; it exists only for an accounts older than 1.0.83 and must be
+  set explicitly. Unset or empty means `enforce`, and so does a mistyped value: a typo in a security
+  setting must not mean "off".
+- ⚠️ **Why enforce is the default (DAT-553).** On 2026-12-17/18 attackers reached u6's
+  `/v1/credentials/update` through the jump with no auth (u6 ran 2.0.63, which had no check at all) and
+  it accepted their writes: four probe names plus a `github_user`/`github_token` pair, which
+  `_apply_credentials_env` then exported to every tool and the prompt offered to the model as the
+  user's GitHub account. Accounts 1.0.83 went live 2026-12-18 and signs every push, so report mode
+  had nothing left to protect. Before flipping, the accounts signing code at the 1.0.83 tag
+  (`JwtService.signAgentCredentialsToken`, `SandboxLifecycleService.doPushCredential`, every push goes
+  through it) was run against this verifier: its tokens pass; a replay, a token reused on another
+  body, no token and another box are refused.
+- **Only the providers accounts pushes may be written** (`credentials.PROVIDERS`, a copy of accounts'
+  `Providers` map). Anything else is a 422 in either mode, without echoing the name.
+- **A signed EMPTY value removes the credential.** That is how accounts' delete
+  (`DeleteCredentialRequestHandler`) has always spoken ("so the agent removes the key"); the agent used
+  to store `""` instead. So deleting a credential in the console now leaves nothing behind.
+- **Names accounts never pushes are dropped at bootstrap** (`credentials.drop_unknown`), logged by name
+  only. The store is one Fernet blob whose key exists only in this process's memory, so nothing
+  outside the agent can clean it; this is how a box that took junk before this build gets clean.
+- **`/health` → `credential_push`**: `{mode, at, signed, reason, applied}` for the LAST push.
+  `signed: true` is accounts signing.
+- Tests: `tests/credential_push.py`, real agent processes with the setting unset (enforce), empty
+  (enforce), `report`, `enforce` and mistyped, plus a store seeded with the u6 junk. Report mode is
+  shown APPLYING every failing push (unsigned, a rogue key, expired, the wrong body, the JWKS
+  unreachable); enforce refuses every reason, the 503, a replay, an unknown provider and an unsigned
+  delete, and applies accounts' delete; the secret is absent from every response and the log. 14 of
+  its checks fail on the report-default build (2ad9050), 52 on the code before signing existed.
 
 ### Only a SESSION token acts as the user (DAT-511)
 
