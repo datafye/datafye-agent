@@ -2988,6 +2988,12 @@ async def bootstrap(authorization: Optional[str] = Header(default=None)):
     except Exception as e:
         logger.error("Bootstrap failed opening credentials store: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Could not open credentials store: {e}")
+    # Names accounts never pushes cannot be removed any other way: the store is one
+    # encrypted blob whose key exists only here, in memory (DAT-553).
+    dropped = credentials_module.drop_unknown(credentials)
+    if dropped:
+        logger.warning("Removed %d stored credential name(s) accounts never pushes: %s",
+                       len(dropped), ", ".join(repr(n[:40]) for n in dropped))
     broker.configure(credentials)
     # Before the key: validating it must go to wherever it will be used.
     _apply_gateway_url(claims.get("llm_gateway_url"))
@@ -3375,16 +3381,17 @@ class CredentialUpdate(BaseModel):
 
 
 # Whether an unsigned or badly signed credential push is refused (DAT-510).
+#   enforce -- THE DEFAULT. A push that fails the check is refused (401; 503 when
+#              the accounts JWKS cannot be fetched) and nothing is written.
 #   report  -- every push is checked and the verdict logged and shown on /health,
-#              but the push is applied either way. The default until accounts
-#              signs every push on every deployment (Accounts 1.0.83).
-#   enforce -- a push that fails the check is refused (401; 503 when the accounts
-#              JWKS cannot be fetched) and nothing is written.
-# ⚠️ Enforcing against an accounts that does not sign refuses EVERY credential
-# push, the Anthropic key included. Flip the default only after 1.0.83 is live.
+#              but the push is applied either way. Only for an accounts that does
+#              not sign (older than Accounts 1.0.83); set it explicitly.
+# Enforce became the default after the 2026-12-17 attack on u6 (DAT-553), where
+# anyone reaching the box through the jump wrote credentials with no auth at all.
+# Accounts 1.0.83 (live 2026-12-18) signs every push.
 CREDENTIAL_PUSH_AUTH_MODES = ("report", "enforce")
 # Unset OR EMPTY means the default: an empty line in agent.env is "not configured", not a typo.
-CREDENTIAL_PUSH_AUTH = (os.getenv("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH") or "").strip().lower() or "report"
+CREDENTIAL_PUSH_AUTH = (os.getenv("DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH") or "").strip().lower() or "enforce"
 if CREDENTIAL_PUSH_AUTH not in CREDENTIAL_PUSH_AUTH_MODES:
     # Fail closed: a typo in a security setting must not quietly mean "off".
     logger.error(f"DATAFYE_AGENT_CREDENTIAL_PUSH_AUTH={CREDENTIAL_PUSH_AUTH!r} is not one of "
@@ -3430,8 +3437,21 @@ async def push_credential(request: Request):
         # Deliberately no detail: pydantic's errors quote the input.
         raise HTTPException(422,
                             "Credential push body must be {provider, value} strings")
-    credentials[update.provider] = update.value
-    logger.info(f"Credential pushed: {update.provider} (generation={credentials.generation()})")
+    if update.provider not in credentials_module.PROVIDERS:
+        # Accounts pushes only the providers it knows, so anything else is not
+        # accounts'. Not echoed: the name came from whoever sent it.
+        _last_credential_push["applied"] = False
+        logger.warning("Credential push REFUSED: not a provider accounts pushes")
+        raise HTTPException(422, "Credential push names a provider accounts does not push")
+    if update.value == "":
+        # Accounts' credential delete pushes an empty value "so the agent removes
+        # the key" (DeleteCredentialRequestHandler). Removing it, rather than
+        # storing "", is what makes a delete leave nothing behind.
+        credentials.pop(update.provider, None)
+        logger.info(f"Credential removed: {update.provider} (generation={credentials.generation()})")
+    else:
+        credentials[update.provider] = update.value
+        logger.info(f"Credential pushed: {update.provider} (generation={credentials.generation()})")
     # The Anthropic key drives chat availability — re-sync it into the
     # process env and re-validate so /health reflects the new value. Every
     # other credential needs to land in the process env too so the CLI's
