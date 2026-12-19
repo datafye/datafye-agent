@@ -10,7 +10,7 @@ read it.
 These checks drive the REAL `require_self_jwt` for each purpose accounts mints. Only the
 signature check (`_decode_bearer`) is stubbed, since the claims are what is under test:
 
-  - purpose absent and purpose "session" pass (accounts' isSessionToken)
+  - only purpose "session" passes (DAT-512: absent passed until accounts stamped every session)
   - every other purpose is refused with 401, including ones accounts has not invented yet
   - the subject and MFA checks still apply to a session token
 
@@ -70,10 +70,14 @@ def main():
     auth.configure(USERNAME)
 
     print("A user session token passes")
-    check(guard({"sub": USERNAME}) == 200, "purpose absent passes (today's Datafye sessions)")
     check(guard({"sub": USERNAME, "purpose": "session"}) == 200, 'purpose "session" passes')
-    check(guard({"sub": USERNAME, "purpose": None}) == 200, "purpose null passes")
-    check(guard({"sub": USERNAME, "mfa_verified": True}) == 200, "an MFA-verified session passes")
+    check(guard({"sub": USERNAME, "purpose": "session", "mfa_verified": True}) == 200,
+          "an MFA-verified session passes")
+
+    print("A token with no purpose is refused (DAT-512)")
+    check(guard({"sub": USERNAME}) == 401, "purpose absent is refused")
+    check(guard({"sub": USERNAME, "purpose": None}) == 401, "purpose null is refused")
+    check(guard({"sub": USERNAME, "purpose": ""}) == 401, "purpose empty is refused")
 
     print("Every other purpose is refused as the user")
     for purpose in NON_SESSION_PURPOSES:
@@ -81,8 +85,8 @@ def main():
         check(got == 401, f"purpose {purpose!r} refused with 401 (got {got})")
 
     print("The other checks still apply to a session")
-    check(guard({"sub": "someone-else"}) == 403, "a session for another user is refused 403")
-    check(guard({"sub": USERNAME, "mfa_verified": False}) == 403,
+    check(guard({"sub": "someone-else", "purpose": "session"}) == 403, "a session for another user is refused 403")
+    check(guard({"sub": USERNAME, "purpose": "session", "mfa_verified": False}) == 403,
           "a session with MFA unmet is refused 403")
 
     print("The refusal says what was wrong, and nothing else")
