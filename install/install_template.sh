@@ -266,12 +266,30 @@ existing_env_var() {
     grep -oP "^$1=\K.*" "${ENV_FILE}" 2>/dev/null || true
 }
 
+# ⚠️ DAT-561: the installer's --github-token is DATAFYE's build credential (private
+# repo clones for SNAPSHOT installs), never the user's. It used to be written into
+# agent.env as DATAFYE_AGENT_GITHUB_TOKEN, which is the agent's systemd
+# EnvironmentFile, so (1) every tool the model runs inherited it, (2) the agent's
+# local-dev credential seed read that same variable as the USER's GitHub token and
+# put Datafye's token in the user's store, and (3) --ami-cleanup left it for every
+# box launched from the image. It now lives only here: root-owned, 0600, never
+# loaded into the agent's environment, deleted by --ami-cleanup.
+INSTALL_TOKEN_FILE=/etc/datafye-agent/install-github-token
+existing_install_token() {
+    [ -f "${INSTALL_TOKEN_FILE}" ] || return 0
+    head -n1 "${INSTALL_TOKEN_FILE}" 2>/dev/null || true
+}
+
 if [ "$IS_UPGRADE" = true ] && [ -f "${ENV_FILE}" ]; then
     info "Preserving existing configuration..."
 
     # An explicitly passed flag always wins; the stored value fills the gap.
     [ -z "$MODE" ]          && MODE=$(existing_env_var DATAFYE_AGENT_MODE)
     [ -z "$DNS_NAME" ]      && DNS_NAME=$(existing_env_var DATAFYE_AGENT_DNS)
+    # The build token lives in a root-only file, never agent.env (DAT-561). An older
+    # install kept it in agent.env as DATAFYE_AGENT_GITHUB_TOKEN; read that once so the
+    # upgrade can move it, and the agent.env written below no longer carries it.
+    [ -z "$GITHUB_TOKEN" ]  && GITHUB_TOKEN=$(existing_install_token)
     [ -z "$GITHUB_TOKEN" ]  && GITHUB_TOKEN=$(existing_env_var DATAFYE_AGENT_GITHUB_TOKEN)
     [ -z "$ACCOUNTS_URL" ]  && ACCOUNTS_URL=$(existing_env_var DATAFYE_ACCOUNTS_URL)
     [ -z "$MCP_SERVER" ]    && MCP_SERVER=$(existing_env_var DATAFYE_AGENT_API_MCP_SERVER)
@@ -893,6 +911,12 @@ clone_or_update_repo() {
         git clone --depth 1 --branch "${git_ref}" "${repo_url}" "${target_dir}" \
             || { error "${label}: failed to clone ${git_ref}"; exit 1; }
     fi
+    # DAT-561: the URL may carry the build token (https://<token>@github.com/...). Git
+    # keeps whatever URL it fetched with as the origin remote, in a .git/config any
+    # user can read, so put back the credential-free URL; the next upgrade passes the
+    # token again for its own fetch only.
+    git -c "safe.directory=${target_dir}" -C "${target_dir}" remote set-url origin \
+        "$(printf '%s' "${repo_url}" | sed -E 's#^(https?://)[^/@]*@#\1#')"
     ok "${label}: ${target_dir}"
 }
 
@@ -1182,11 +1206,21 @@ DATAFYE_AGENT_SAMPLES_DIR=${SAMPLES_DIR}
 DATAFYE_AGENT_CLI_PATH=${CLI_PATH}
 DATAFYE_AGENT_DNS=${DNS_NAME}
 DATAFYE_AGENT_PINNED=${PINNED}
-DATAFYE_AGENT_GITHUB_TOKEN=${GITHUB_TOKEN}
 DATAFYE_ACCOUNTS_URL=${ACCOUNTS_URL}
 DATAFYE_AGENT_API_MCP_SERVER=${MCP_SERVER}
 EOF
 chmod 600 "${ENV_FILE}"
+# The build token, if any, outside agent.env (DAT-561): root-only, read back by the
+# next upgrade, never in the agent's environment. No token, no file.
+if [ -n "${GITHUB_TOKEN}" ]; then
+    ( umask 077; mkdir -p "$(dirname "${INSTALL_TOKEN_FILE}")"
+      printf '%s\n' "${GITHUB_TOKEN}" > "${INSTALL_TOKEN_FILE}.new"
+      mv -f "${INSTALL_TOKEN_FILE}.new" "${INSTALL_TOKEN_FILE}" )
+    chown root:root "${INSTALL_TOKEN_FILE}"
+    chmod 600 "${INSTALL_TOKEN_FILE}"
+else
+    rm -f "${INSTALL_TOKEN_FILE}"
+fi
 echo "${VERSION}" > "${INSTALL_DIR}/version"
 ok "Config: ${ENV_FILE}"
 
@@ -1596,12 +1630,33 @@ if [ "$AMI_CLEANUP" = true ]; then
     rm -rf /var/log/nginx/*.log 2>/dev/null || true
     rm -f /var/log/datafye-agent-upgrade.log
 
+    # DAT-561: the build token is Datafye's, never a launched box's.
+    rm -f "${INSTALL_TOKEN_FILE}"
+
     # Clean Docker
     docker system prune -f 2>/dev/null || true
 
     # Clear shell history
     > /root/.bash_history
     history -c 2>/dev/null || true
+
+    # DAT-561: fail the bake rather than ship a secret. By pattern, not by a list of
+    # names, so a secret-bearing key added to agent.env later cannot be missed:
+    # any *TOKEN*, *SECRET*, *KEY* or *PASSWORD* key with a value, any credential in a
+    # git remote under /opt/datafye, or the build-token file still present.
+    _leaks=""
+    if [ -f "${ENV_FILE}" ] && grep -qE '^[A-Z0-9_]*(TOKEN|SECRET|KEY|PASSWORD)[A-Z0-9_]*=.+' "${ENV_FILE}"; then
+        _leaks="${_leaks} agent.env:$(grep -oE '^[A-Z0-9_]*(TOKEN|SECRET|KEY|PASSWORD)[A-Z0-9_]*=.+' "${ENV_FILE}" | cut -d= -f1 | tr '\n' ',')"
+    fi
+    for _cfg in $(find /opt/datafye -path '*/.git/config' 2>/dev/null); do
+        if grep -qE 'url *= *https?://[^/]*@' "${_cfg}"; then _leaks="${_leaks} ${_cfg}"; fi
+    done
+    if [ -e "${INSTALL_TOKEN_FILE}" ]; then _leaks="${_leaks} ${INSTALL_TOKEN_FILE}"; fi
+    if [ -n "${_leaks}" ]; then
+        # Names and paths only, never a value.
+        error "AMI cleanup refused: a secret would ship in the image:${_leaks}"
+        exit 1
+    fi
 
     ok "AMI cleanup complete"
 
