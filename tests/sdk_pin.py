@@ -168,12 +168,19 @@ def test_a_failed_probe_is_not_repeated_on_every_request():
 
 def test_bom_reports_the_harness():
     os.environ.setdefault("DATAFYE_AGENT_STATE_DIR", tempfile.mkdtemp())
+    import hashlib
+    import auth
     import harness
     import main
     real = harness.describe
     harness.describe = lambda: {"sdk_version": "9.9.9", "cli_version": "1.2.3 (Claude Code)", "cli_source": "bundled"}
+    # Since DAT-554 /v1/bom answers only an admitted caller: here, the box's local token.
+    sha = os.path.join(tempfile.mkdtemp(), "health-local.sha256")
+    with open(sha, "w") as f:
+        f.write(hashlib.sha256(b"local-token").hexdigest())
+    auth.LOCAL_HEALTH_SHA256_FILE = sha
     try:
-        doc = asyncio.run(main.bom())
+        doc = asyncio.run(main.bom(authorization=None, x_agent_local_token="local-token"))
     finally:
         harness.describe = real
     check(doc.get("harness", {}).get("sdk_version") == "9.9.9" and doc["harness"].get("cli_source") == "bundled",

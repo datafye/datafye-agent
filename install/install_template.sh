@@ -208,11 +208,36 @@ fi
 if [ "${DATAFYE_AUTO_UPGRADE:-}" = "1" ] && [ -f "${INSTALL_DIR}/version" ]; then
     _guard_port=$(grep -oP '^DATAFYE_AGENT_PORT=\K.*' "${INSTALL_DIR}/agent.env" 2>/dev/null || true)
     _guard_port="${_guard_port:-18780}"
-    _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    # DAT-554: running_jobs is detail, served only with the box's local token. The
+    # token goes in through a process substitution, never on a command line (a turn
+    # runs as the agent user and could read another process's argv).
+    _guard_tok=/etc/datafye-agent/health-local.token
+    if [ -r "${_guard_tok}" ]; then
+        _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 \
+            -H @<(printf 'X-Agent-Local-Token: %s\n' "$(<"${_guard_tok}")") \
+            "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    else
+        _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    fi
     if [ -n "${_guard_health}" ]; then
+        # A body without the detail (no token, or a refused one) is "unknown", and
+        # unknown must never read as idle: a missing running_jobs would read as 0
+        # and restart the agent mid-turn. An agent older than DAT-554 has no
+        # "detail" field and still serves running_jobs to anyone. Same answer as
+        # upgrade-check.sh's gate for every body (tests/health_detail.py).
         _guard_rj=$(printf '%s' "${_guard_health}" | python3 -c 'import sys,json
-try: print(json.load(sys.stdin).get("running_jobs",0) or 0)
-except Exception: print(0)' 2>/dev/null || echo 0)
+try:
+    h = json.load(sys.stdin)
+    if h.get("detail") is True or ("detail" not in h and "running_jobs" in h):
+        print(int(h.get("running_jobs") or 0))
+    else:
+        print("unknown")
+except Exception:
+    print("unknown")' 2>/dev/null || echo unknown)
+        if [ "${_guard_rj}" = "unknown" ]; then
+            info "Auto-upgrade aborted: the agent did not report whether a turn is running (local /health token missing or refused); next cron tick will retry."
+            exit 0
+        fi
         if [ "${_guard_rj}" -gt 0 ] 2>/dev/null; then
             info "Auto-upgrade aborted: agent is mid-turn (running_jobs=${_guard_rj}); next cron tick will retry."
             exit 0
@@ -1238,6 +1263,36 @@ cat > "${INSTALL_DIR}/bom.json" << EOF
 EOF
 ok "BOM: ${INSTALL_DIR}/bom.json"
 
+# ── Local /health token helper (DAT-554) ─────────────────────────
+# /health gives its detail (running turns, activity) only to accounts' signed poll,
+# the user's session, or a caller holding this box's local token: the upgrade cron
+# and the install guard above. The token is made fresh at every agent start by a
+# ROOT ExecStartPre: a root-only file (0600), and only its SHA-256 is readable by
+# the agent user, so a turn (which runs as that user) can never read the token
+# itself. The helper lives in /usr/local/sbin, root-owned, never under the install
+# dir: a root hook running a script the agent user could rewrite would hand a turn
+# root. Installed by atomic replace. Same as the N5 support agent (RUMI-604).
+_ht=/usr/local/sbin/datafye-agent-health-token
+cat > "${_ht}.new" << 'HEALTHTOKEN'
+#!/bin/bash
+# Make a fresh local /health token at every agent start, and publish its SHA-256
+# (DAT-554). Fresh each start, so a restart retires any token seen before it.
+set -eu
+d=/etc/datafye-agent
+umask 077
+mkdir -p "$d"
+chmod 711 "$d"
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/health-local.token.new"
+chmod 600 "$d/health-local.token.new"
+mv -f "$d/health-local.token.new" "$d/health-local.token"
+sha256sum < "$d/health-local.token" | cut -d' ' -f1 > "$d/health-local.sha256.new"
+chmod 644 "$d/health-local.sha256.new"
+mv -f "$d/health-local.sha256.new" "$d/health-local.sha256"
+HEALTHTOKEN
+chown root:root "${_ht}.new"
+chmod 755 "${_ht}.new"
+mv -f "${_ht}.new" "${_ht}"
+
 # ── Write systemd service ────────────────────────────────────────
 cat > /etc/systemd/system/datafye-agent.service << EOF
 [Unit]
@@ -1253,6 +1308,9 @@ User=datafye
 # CLI symlink) explicitly. The default PATH otherwise omits both.
 Environment=PATH=/home/datafye/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=${ENV_FILE}
+# DAT-554: a fresh local /health token for the upgrade checks, made as root (+)
+# whatever User= says; a failure (-) never stops the agent, the checks then wait.
+ExecStartPre=-+/usr/local/sbin/datafye-agent-health-token
 ExecStart=${VENV_DIR}/bin/python ${AGENT_CODE_DIR}/main.py
 Restart=on-failure
 RestartSec=5
@@ -1629,6 +1687,13 @@ if [ "$AMI_CLEANUP" = true ]; then
     journalctl --vacuum-time=1s 2>/dev/null || true
     rm -rf /var/log/nginx/*.log 2>/dev/null || true
     rm -f /var/log/datafye-agent-upgrade.log
+    # DAT-554: the local /health token is per box. One made during the bake would
+    # ship in the image as the same secret on every box; the unit's ExecStartPre
+    # makes a fresh one at every start.
+    rm -f /etc/datafye-agent/health-local.token /etc/datafye-agent/health-local.sha256
+    # ...and the /health recovery switch: a box launched from the image must start
+    # with the detail locked down, whatever the bake box was set to.
+    rm -f /etc/datafye-agent/health-detail-public
 
     # DAT-561: the build token is Datafye's, never a launched box's.
     rm -f "${INSTALL_TOKEN_FILE}"

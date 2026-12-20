@@ -115,14 +115,33 @@ if [ -f "${ENV_FILE}" ]; then
 fi
 WINDOW_SECONDS="${DATAFYE_UPGRADE_INACTIVITY_WINDOW:-120}"
 
-health_json=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${AGENT_PORT}/health" 2>/dev/null || true)
+# DAT-554: the idle signals are /health detail, served only with this box's local
+# token (root-only file, made fresh at every agent start). It goes in through a
+# process substitution, never on a command line: a turn runs as the agent user and
+# could read another process's argv.
+LOCAL_TOKEN_FILE=/etc/datafye-agent/health-local.token
+if [ -r "${LOCAL_TOKEN_FILE}" ]; then
+    health_json=$(curl -fsS --connect-timeout 3 --max-time 5 \
+        -H @<(printf 'X-Agent-Local-Token: %s\n' "$(<"${LOCAL_TOKEN_FILE}")") \
+        "http://127.0.0.1:${AGENT_PORT}/health" 2>/dev/null || true)
+else
+    health_json=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${AGENT_PORT}/health" 2>/dev/null || true)
+fi
 if [ -n "${health_json}" ]; then
     verdict=$(printf '%s' "${health_json}" | python3 -c '
 import sys, json, time
 try:
     h = json.load(sys.stdin)
 except Exception:
-    print("PROCEED unparseable-health"); sys.exit(0)
+    # Unknown, not idle (DAT-554), and the same answer as the install.sh guard: if
+    # this proceeded, the guard would abort, and the box would fetch install.sh every
+    # minute without ever upgrading.
+    print("DEFER unparseable-health"); sys.exit(0)
+# A body without the detail is "unknown", never idle: missing fields would read as
+# 0 / never-active and upgrade mid-turn. An agent older than DAT-554 has no
+# "detail" field and still serves the idle fields to anyone.
+if not (h.get("detail") is True or ("detail" not in h and "running_jobs" in h)):
+    print("DEFER no-detail (local /health token missing or refused)"); sys.exit(0)
 window_ms = int(sys.argv[1]) * 1000
 now_ms = int(time.time() * 1000)
 rj = h.get("running_jobs", 0) or 0

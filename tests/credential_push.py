@@ -191,7 +191,12 @@ class Agent:
         return set(msgpack.unpackb(Fernet(self.key).decrypt(self.store.read_bytes()), raw=False))
 
     def last_push(self):
-        return httpx.get(f"{self.base}/health", timeout=12).json().get("credential_push") or {}
+        # The full /health body needs accounts' agent-health token since DAT-554.
+        now = int(time.time())
+        token = _sign({"sub": _USER, "user_id": _USER, "iss": _ISSUER, "aud": "yukti",
+                       "purpose": "agent-health", "iat": now, "exp": now + 120})
+        return httpx.get(f"{self.base}/health", timeout=12,
+                         headers={"Authorization": f"Bearer {token}"}).json().get("credential_push") or {}
 
     def stop(self):
         self.proc.terminate()
