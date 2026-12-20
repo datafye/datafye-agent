@@ -1105,6 +1105,39 @@ sudo ./install.sh --mode hosted --ami-cleanup
 # See first-boot.sh for details
 ```
 
+### The installer's GitHub token is Datafye's, not the user's (DAT-561)
+
+`--github-token` is a **build** credential: it clones the private repos a SNAPSHOT install needs.
+It used to be written into `agent.env` as `DATAFYE_AGENT_GITHUB_TOKEN`, and that one line did
+three kinds of damage:
+
+1. `agent.env` is the agent's systemd `EnvironmentFile`, so the agent process, and every tool
+   the model runs, inherited Datafye's token.
+2. `DATAFYE_AGENT_GITHUB_TOKEN` is ALSO the agent's local-dev seed for the **user's** personal
+   GitHub token (`_credential_env_seed`), so on a box installed with `--github-token` the user's
+   first credential store took Datafye's token as their own.
+3. `--ami-cleanup` never removed it, and the tokenised clone URL stayed behind as the `origin`
+   remote in the docs and agent clones' `.git/config`.
+
+Now:
+- The token lives only in **`/etc/datafye-agent/install-github-token`** (root, 0600), never
+  loaded into the agent's environment. The next upgrade reads it from there; a token an older
+  install left in `agent.env` is read once and migrated, and the rewritten `agent.env` no longer
+  carries it. No token, no file.
+- `clone_or_update_repo` resets every clone's `origin` to the **credential-free URL** after each
+  clone or fetch; the next upgrade passes the token again for its own fetch only.
+- `--ami-cleanup` deletes the token file and then **fails the bake** if a secret survives:
+  any `*TOKEN*`/`*SECRET*`/`*KEY*`/`*PASSWORD*` key with a value in `agent.env`, any credential in
+  a git remote under `/opt/datafye`, or the token file. By **pattern**, not a list of names, so a
+  secret-bearing key added later cannot be missed. It names keys and paths, never values.
+  df-release-manager's bake gate (DAT-557) checks the same from outside.
+- ⚠️ **A box already installed with `--github-token` keeps its pollution until something clears
+  it.** The upgrade moves the token out of `agent.env` and fixes the remotes, but a user store
+  seeded with it still holds it as `github_token`; clear it from the console (an empty push
+  removes it since DAT-510). The current hosted AMI was baked without a token, so the fleet is
+  clean; developer SNAPSHOT boxes are the ones to check.
+- `tests/installer_carry_forward.sh` pins all of it (text checks of the template).
+
 ### Installed Layout
 
 ```

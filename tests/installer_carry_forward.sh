@@ -48,7 +48,7 @@ for key in ${persisted}; do
 done
 
 echo "== the settings that bit us are specifically covered =="
-for key in DATAFYE_AGENT_PINNED DATAFYE_ACCOUNTS_URL DATAFYE_AGENT_GITHUB_TOKEN DATAFYE_AGENT_API_MCP_SERVER; do
+for key in DATAFYE_AGENT_PINNED DATAFYE_ACCOUNTS_URL DATAFYE_AGENT_API_MCP_SERVER; do
     grep -qx "${key}" <<< "${persisted}" || fail "${key} is not persisted at all"
     grep -qx "${key}" <<< "${carried}"   || fail "${key} is not carried forward"
 done
@@ -61,6 +61,28 @@ grep -qx DATAFYE_AGENT_API_MCP_SERVER <<< "${carried}" \
   && ok "the MCP server choice survives (it is the switch back to npm, DAT-439)"
 grep -q 'DATAFYE_AGENT_API_MCP_URL=' <(awk '/^cat > "\$\{ENV_FILE\}"/,/^EOF$/' "${TEMPLATE}") \
   && fail "agent.env pins DATAFYE_AGENT_API_MCP_URL, which overrides the MCP server switch"
+
+echo "== the build token never reaches agent.env, a git remote or an image (DAT-561) =="
+if grep -q 'DATAFYE_AGENT_GITHUB_TOKEN=' <(awk '/^cat > "\$\{ENV_FILE\}"/,/^EOF$/' "${TEMPLATE}"); then
+    fail "agent.env carries the build token: it is the agent's EnvironmentFile, so every tool inherits it"
+else
+    ok "agent.env does not carry the build token"
+fi
+grep -q 'GITHUB_TOKEN=$(existing_install_token)' "${TEMPLATE}" \
+  && ok "the build token is carried forward from the root-only file" \
+  || fail "the build token is not carried forward from the root-only file (SNAPSHOT upgrades would lose private clones)"
+grep -q 'GITHUB_TOKEN=$(existing_env_var DATAFYE_AGENT_GITHUB_TOKEN)' "${TEMPLATE}" \
+  && ok "a token an older install left in agent.env is migrated once" \
+  || fail "a token an older install left in agent.env is not migrated (the upgrade would drop it)"
+grep -q "remote set-url origin" <(awk '/^clone_or_update_repo\(\)/,/^}/' "${TEMPLATE}") \
+  && grep -qF "sed -E 's#^(https?://)[^/@]*@#" "${TEMPLATE}" \
+  && ok "every clone's origin is reset to the credential-free URL" \
+  || fail "a clone keeps a token-bearing URL as its origin remote"
+amic=$(awk '/^if \[ "\$AMI_CLEANUP" = true \]; then/,/^fi$/' "${TEMPLATE}" | tail -n +1)
+grep -q 'rm -f "${INSTALL_TOKEN_FILE}"' <<< "${amic}" \
+  && ok "--ami-cleanup deletes the build token" || fail "--ami-cleanup leaves the build token"
+grep -q 'AMI cleanup refused: a secret would ship in the image' <<< "${amic}" \
+  && ok "--ami-cleanup fails the bake when a secret survives" || fail "--ami-cleanup does not fail on a surviving secret"
 
 echo "== a flag that exists must be persisted, or be a deliberate one-shot =="
 # Flags about THIS invocation only. Carrying them forward would re-apply an
