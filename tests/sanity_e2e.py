@@ -227,7 +227,11 @@ def main():
                        headers={"Authorization": f"Bearer {boot}"}, timeout=30)
         check("bootstrap accepts accounts-signed token", r.status_code == 200)
 
-        h = httpx.get(f"{AGENT}/health", timeout=5).json()
+        # The full body needs a token since DAT-554; the anonymous one is liveness only.
+        anon = httpx.get(f"{AGENT}/health", timeout=5).json()
+        check("anonymous /health: liveness only", anon.get("detail") is False and "username" not in anon)
+        h = httpx.get(f"{AGENT}/health", timeout=5,
+                      headers={"Authorization": f"Bearer {mint({'sub': USER, 'user_id': USER, 'aud': 'yukti', 'purpose': 'agent-health'}, ttl=120)}"}).json()
         check("post-bootstrap: identity bound", h.get("username") == USER)
         check("post-bootstrap: anthropic key validated",
               h.get("anthropic_key_status") in ("ok", "unvalidated"))

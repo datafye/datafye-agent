@@ -208,11 +208,36 @@ fi
 if [ "${DATAFYE_AUTO_UPGRADE:-}" = "1" ] && [ -f "${INSTALL_DIR}/version" ]; then
     _guard_port=$(grep -oP '^DATAFYE_AGENT_PORT=\K.*' "${INSTALL_DIR}/agent.env" 2>/dev/null || true)
     _guard_port="${_guard_port:-18780}"
-    _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    # DAT-554: running_jobs is detail, served only with the box's local token. The
+    # token goes in through a process substitution, never on a command line (a turn
+    # runs as the agent user and could read another process's argv).
+    _guard_tok=/etc/datafye-agent/health-local.token
+    if [ -r "${_guard_tok}" ]; then
+        _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 \
+            -H @<(printf 'X-Agent-Local-Token: %s\n' "$(<"${_guard_tok}")") \
+            "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    else
+        _guard_health=$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${_guard_port}/health" 2>/dev/null || true)
+    fi
     if [ -n "${_guard_health}" ]; then
+        # A body without the detail (no token, or a refused one) is "unknown", and
+        # unknown must never read as idle: a missing running_jobs would read as 0
+        # and restart the agent mid-turn. An agent older than DAT-554 has no
+        # "detail" field and still serves running_jobs to anyone. Same answer as
+        # upgrade-check.sh's gate for every body (tests/health_detail.py).
         _guard_rj=$(printf '%s' "${_guard_health}" | python3 -c 'import sys,json
-try: print(json.load(sys.stdin).get("running_jobs",0) or 0)
-except Exception: print(0)' 2>/dev/null || echo 0)
+try:
+    h = json.load(sys.stdin)
+    if h.get("detail") is True or ("detail" not in h and "running_jobs" in h):
+        print(int(h.get("running_jobs") or 0))
+    else:
+        print("unknown")
+except Exception:
+    print("unknown")' 2>/dev/null || echo unknown)
+        if [ "${_guard_rj}" = "unknown" ]; then
+            info "Auto-upgrade aborted: the agent did not report whether a turn is running (local /health token missing or refused); next cron tick will retry."
+            exit 0
+        fi
         if [ "${_guard_rj}" -gt 0 ] 2>/dev/null; then
             info "Auto-upgrade aborted: agent is mid-turn (running_jobs=${_guard_rj}); next cron tick will retry."
             exit 0
@@ -266,12 +291,30 @@ existing_env_var() {
     grep -oP "^$1=\K.*" "${ENV_FILE}" 2>/dev/null || true
 }
 
+# ⚠️ DAT-561: the installer's --github-token is DATAFYE's build credential (private
+# repo clones for SNAPSHOT installs), never the user's. It used to be written into
+# agent.env as DATAFYE_AGENT_GITHUB_TOKEN, which is the agent's systemd
+# EnvironmentFile, so (1) every tool the model runs inherited it, (2) the agent's
+# local-dev credential seed read that same variable as the USER's GitHub token and
+# put Datafye's token in the user's store, and (3) --ami-cleanup left it for every
+# box launched from the image. It now lives only here: root-owned, 0600, never
+# loaded into the agent's environment, deleted by --ami-cleanup.
+INSTALL_TOKEN_FILE=/etc/datafye-agent/install-github-token
+existing_install_token() {
+    [ -f "${INSTALL_TOKEN_FILE}" ] || return 0
+    head -n1 "${INSTALL_TOKEN_FILE}" 2>/dev/null || true
+}
+
 if [ "$IS_UPGRADE" = true ] && [ -f "${ENV_FILE}" ]; then
     info "Preserving existing configuration..."
 
     # An explicitly passed flag always wins; the stored value fills the gap.
     [ -z "$MODE" ]          && MODE=$(existing_env_var DATAFYE_AGENT_MODE)
     [ -z "$DNS_NAME" ]      && DNS_NAME=$(existing_env_var DATAFYE_AGENT_DNS)
+    # The build token lives in a root-only file, never agent.env (DAT-561). An older
+    # install kept it in agent.env as DATAFYE_AGENT_GITHUB_TOKEN; read that once so the
+    # upgrade can move it, and the agent.env written below no longer carries it.
+    [ -z "$GITHUB_TOKEN" ]  && GITHUB_TOKEN=$(existing_install_token)
     [ -z "$GITHUB_TOKEN" ]  && GITHUB_TOKEN=$(existing_env_var DATAFYE_AGENT_GITHUB_TOKEN)
     [ -z "$ACCOUNTS_URL" ]  && ACCOUNTS_URL=$(existing_env_var DATAFYE_ACCOUNTS_URL)
     [ -z "$MCP_SERVER" ]    && MCP_SERVER=$(existing_env_var DATAFYE_AGENT_API_MCP_SERVER)
@@ -893,6 +936,12 @@ clone_or_update_repo() {
         git clone --depth 1 --branch "${git_ref}" "${repo_url}" "${target_dir}" \
             || { error "${label}: failed to clone ${git_ref}"; exit 1; }
     fi
+    # DAT-561: the URL may carry the build token (https://<token>@github.com/...). Git
+    # keeps whatever URL it fetched with as the origin remote, in a .git/config any
+    # user can read, so put back the credential-free URL; the next upgrade passes the
+    # token again for its own fetch only.
+    git -c "safe.directory=${target_dir}" -C "${target_dir}" remote set-url origin \
+        "$(printf '%s' "${repo_url}" | sed -E 's#^(https?://)[^/@]*@#\1#')"
     ok "${label}: ${target_dir}"
 }
 
@@ -1182,11 +1231,21 @@ DATAFYE_AGENT_SAMPLES_DIR=${SAMPLES_DIR}
 DATAFYE_AGENT_CLI_PATH=${CLI_PATH}
 DATAFYE_AGENT_DNS=${DNS_NAME}
 DATAFYE_AGENT_PINNED=${PINNED}
-DATAFYE_AGENT_GITHUB_TOKEN=${GITHUB_TOKEN}
 DATAFYE_ACCOUNTS_URL=${ACCOUNTS_URL}
 DATAFYE_AGENT_API_MCP_SERVER=${MCP_SERVER}
 EOF
 chmod 600 "${ENV_FILE}"
+# The build token, if any, outside agent.env (DAT-561): root-only, read back by the
+# next upgrade, never in the agent's environment. No token, no file.
+if [ -n "${GITHUB_TOKEN}" ]; then
+    ( umask 077; mkdir -p "$(dirname "${INSTALL_TOKEN_FILE}")"
+      printf '%s\n' "${GITHUB_TOKEN}" > "${INSTALL_TOKEN_FILE}.new"
+      mv -f "${INSTALL_TOKEN_FILE}.new" "${INSTALL_TOKEN_FILE}" )
+    chown root:root "${INSTALL_TOKEN_FILE}"
+    chmod 600 "${INSTALL_TOKEN_FILE}"
+else
+    rm -f "${INSTALL_TOKEN_FILE}"
+fi
 echo "${VERSION}" > "${INSTALL_DIR}/version"
 ok "Config: ${ENV_FILE}"
 
@@ -1204,6 +1263,36 @@ cat > "${INSTALL_DIR}/bom.json" << EOF
 EOF
 ok "BOM: ${INSTALL_DIR}/bom.json"
 
+# ── Local /health token helper (DAT-554) ─────────────────────────
+# /health gives its detail (running turns, activity) only to accounts' signed poll,
+# the user's session, or a caller holding this box's local token: the upgrade cron
+# and the install guard above. The token is made fresh at every agent start by a
+# ROOT ExecStartPre: a root-only file (0600), and only its SHA-256 is readable by
+# the agent user, so a turn (which runs as that user) can never read the token
+# itself. The helper lives in /usr/local/sbin, root-owned, never under the install
+# dir: a root hook running a script the agent user could rewrite would hand a turn
+# root. Installed by atomic replace. Same as the N5 support agent (RUMI-604).
+_ht=/usr/local/sbin/datafye-agent-health-token
+cat > "${_ht}.new" << 'HEALTHTOKEN'
+#!/bin/bash
+# Make a fresh local /health token at every agent start, and publish its SHA-256
+# (DAT-554). Fresh each start, so a restart retires any token seen before it.
+set -eu
+d=/etc/datafye-agent
+umask 077
+mkdir -p "$d"
+chmod 711 "$d"
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/health-local.token.new"
+chmod 600 "$d/health-local.token.new"
+mv -f "$d/health-local.token.new" "$d/health-local.token"
+sha256sum < "$d/health-local.token" | cut -d' ' -f1 > "$d/health-local.sha256.new"
+chmod 644 "$d/health-local.sha256.new"
+mv -f "$d/health-local.sha256.new" "$d/health-local.sha256"
+HEALTHTOKEN
+chown root:root "${_ht}.new"
+chmod 755 "${_ht}.new"
+mv -f "${_ht}.new" "${_ht}"
+
 # ── Write systemd service ────────────────────────────────────────
 cat > /etc/systemd/system/datafye-agent.service << EOF
 [Unit]
@@ -1219,6 +1308,9 @@ User=datafye
 # CLI symlink) explicitly. The default PATH otherwise omits both.
 Environment=PATH=/home/datafye/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=${ENV_FILE}
+# DAT-554: a fresh local /health token for the upgrade checks, made as root (+)
+# whatever User= says; a failure (-) never stops the agent, the checks then wait.
+ExecStartPre=-+/usr/local/sbin/datafye-agent-health-token
 ExecStart=${VENV_DIR}/bin/python ${AGENT_CODE_DIR}/main.py
 Restart=on-failure
 RestartSec=5
@@ -1595,6 +1687,16 @@ if [ "$AMI_CLEANUP" = true ]; then
     journalctl --vacuum-time=1s 2>/dev/null || true
     rm -rf /var/log/nginx/*.log 2>/dev/null || true
     rm -f /var/log/datafye-agent-upgrade.log
+    # DAT-554: the local /health token is per box. One made during the bake would
+    # ship in the image as the same secret on every box; the unit's ExecStartPre
+    # makes a fresh one at every start.
+    rm -f /etc/datafye-agent/health-local.token /etc/datafye-agent/health-local.sha256
+    # ...and the /health recovery switch: a box launched from the image must start
+    # with the detail locked down, whatever the bake box was set to.
+    rm -f /etc/datafye-agent/health-detail-public
+
+    # DAT-561: the build token is Datafye's, never a launched box's.
+    rm -f "${INSTALL_TOKEN_FILE}"
 
     # Clean Docker
     docker system prune -f 2>/dev/null || true
@@ -1602,6 +1704,24 @@ if [ "$AMI_CLEANUP" = true ]; then
     # Clear shell history
     > /root/.bash_history
     history -c 2>/dev/null || true
+
+    # DAT-561: fail the bake rather than ship a secret. By pattern, not by a list of
+    # names, so a secret-bearing key added to agent.env later cannot be missed:
+    # any *TOKEN*, *SECRET*, *KEY* or *PASSWORD* key with a value, any credential in a
+    # git remote under /opt/datafye, or the build-token file still present.
+    _leaks=""
+    if [ -f "${ENV_FILE}" ] && grep -qE '^[A-Z0-9_]*(TOKEN|SECRET|KEY|PASSWORD)[A-Z0-9_]*=.+' "${ENV_FILE}"; then
+        _leaks="${_leaks} agent.env:$(grep -oE '^[A-Z0-9_]*(TOKEN|SECRET|KEY|PASSWORD)[A-Z0-9_]*=.+' "${ENV_FILE}" | cut -d= -f1 | tr '\n' ',')"
+    fi
+    for _cfg in $(find /opt/datafye -path '*/.git/config' 2>/dev/null); do
+        if grep -qE 'url *= *https?://[^/]*@' "${_cfg}"; then _leaks="${_leaks} ${_cfg}"; fi
+    done
+    if [ -e "${INSTALL_TOKEN_FILE}" ]; then _leaks="${_leaks} ${INSTALL_TOKEN_FILE}"; fi
+    if [ -n "${_leaks}" ]; then
+        # Names and paths only, never a value.
+        error "AMI cleanup refused: a secret would ship in the image:${_leaks}"
+        exit 1
+    fi
 
     ok "AMI cleanup complete"
 

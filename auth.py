@@ -39,8 +39,11 @@ Trust chain:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
+import time
 
 import jwt
 from fastapi import Header, HTTPException, status
@@ -333,6 +336,173 @@ async def require_self_jwt(authorization: str | None = Header(default=None)) -> 
     return claims
 
 
+# -- Who may read the box's full status (DAT-554) ---------------------------
+#
+# /health and /v1/bom are reachable from the internet (the jump routes
+# <username>.app.datafye.io to the agent). Anonymous /health is liveness only:
+# status, agent_version, bootstrapped, agent_identity_refused, detail=false.
+# Accounts and the box's own upgrade checks need all of it before bootstrap or
+# while accounts is unreachable, and none of it describes the user. The rest
+# (who the user is, which credentials are set, activity, running turns, the
+# foundry and the descriptor's symbols, broker and mode) goes only to:
+#
+#   * accounts, which signs every /health poll (Datafye Accounts, port of N5's
+#     SUT-360) with
+#       iss       accounts' issuer
+#       sub       the box's user, and user_id with the same value
+#       purpose   "agent-health" (exactly; it passes nowhere else, since the push
+#                 and session checks are allow-lists)
+#       aud       "yukti", or a list containing it
+#       iat, exp  exp - iat <= 120 s. NOT single-use: accounts reuses one token
+#                 for its life, so a jti cache would refuse its own retries.
+#   * the user's own session token: the Yukti workspace reads the foundry block
+#     (DAT-234) and the BOM. A Datafye addition; the N5 agents have no such reader.
+#   * the box's own root-run upgrade checks, which send X-Agent-Local-Token. The
+#     token lives in a root-only file made fresh at every agent start (each box
+#     its own; the bake deletes it); the agent reads only its SHA-256. A turn runs
+#     as the agent's user, so it can read the hash and never the token. No
+#     loopback-IP check: a proxy on the box (standalone nginx, an app the model
+#     built) would make every caller look local.
+#
+# Neither check ever raises or answers 401: a caller that fails gets liveness
+# only, so readiness polls keep working before bootstrap and while accounts is
+# unreachable. Same contract as the N5 support agent (RUMI-604), so both forks'
+# accounts code reads one shape.
+
+PURPOSE_AGENT_HEALTH = "agent-health"
+HEALTH_AUDIENCE = "yukti"
+HEALTH_TOKEN_MAX_LIFETIME_SECONDS = 120
+_HEALTH_LEEWAY_SECONDS = 30
+LOCAL_HEALTH_SHA256_FILE = os.getenv("DATAFYE_AGENT_LOCAL_HEALTH_SHA256_FILE",
+                                     "/etc/datafye-agent/health-local.sha256")
+
+# Recovery switch: while this file exists everyone gets the full body, as before
+# DAT-554. Only for a box paired with an accounts that does not sign its polls yet
+# (it would otherwise lose the activity it needs and show the box's activity as not
+# shared). A ROOT-owned file, deliberately not an agent.env variable: agent.env is
+# readable and writable by the agent's user, so a prompted turn could switch the
+# detail back on, and an installer that carried the switch across upgrades would
+# make that permanent (review 2 of N5's port). The installer never creates it;
+# --ami-cleanup deletes it. Checked per request (a stat), so it takes effect
+# without a restart.
+HEALTH_PUBLIC_FILE = os.getenv("DATAFYE_AGENT_HEALTH_PUBLIC_FILE",
+                               "/etc/datafye-agent/health-detail-public")
+
+
+def health_detail_public() -> bool:
+    """Is the recovery switch on? Never raises."""
+    return os.path.isfile(HEALTH_PUBLIC_FILE)
+
+
+_local_unreadable_warned = False
+
+
+def local_token_ok(local_token: str | None) -> bool:
+    """Does the X-Agent-Local-Token header hash to the box's recorded hash?
+
+    Never raises. A small local file read, so callers may run it on the event
+    loop: the upgrade checks must never queue behind slow JWT checks (their 5 s
+    curl timeout reads as "unreachable, proceed" and would upgrade mid-turn).
+    """
+    global _local_unreadable_warned
+    ok = False
+    if local_token:
+        try:
+            with open(LOCAL_HEALTH_SHA256_FILE, encoding="ascii") as f:
+                expected = f.read().strip().lower()
+            got = hashlib.sha256(local_token.strip().encode()).hexdigest()
+            ok = len(expected) == 64 and hmac.compare_digest(got, expected)
+        except (OSError, UnicodeError) as e:
+            # Once: anyone can send the header, so a per-request WARNING would let
+            # the public port flood the journal while the hash file is missing.
+            if not _local_unreadable_warned:
+                _local_unreadable_warned = True
+                logger.warning("/health local token could not be checked (further failures at DEBUG): %s", e)
+            else:
+                logger.debug("/health local token could not be checked: %s", e)
+    return ok
+
+
+def _health_claims_ok(claims: dict) -> str:
+    """Empty when these verified claims are accounts' agent-health token for
+    this box, otherwise why not. Separate from the decode so it is testable
+    without a signed token."""
+    reason = ""
+    try:
+        lifetime = float(claims["exp"]) - float(claims["iat"])
+        future = float(claims["iat"]) > time.time() + _HEALTH_LEEWAY_SECONDS
+    except (KeyError, TypeError, ValueError):
+        lifetime, future = None, False
+    if claims.get("purpose") != PURPOSE_AGENT_HEALTH:
+        reason = f"purpose is {claims.get('purpose')!r}"
+    elif claims.get("sub") != _AGENT_USERNAME or claims.get("user_id") != _AGENT_USERNAME:
+        reason = "token is for another user"
+    elif lifetime is None:
+        reason = "token exp/iat unreadable"
+    elif lifetime > HEALTH_TOKEN_MAX_LIFETIME_SECONDS or future:
+        reason = f"token life {lifetime:.0f}s or iat in the future"
+    return reason
+
+
+def health_token_ok(authorization: str | None) -> bool:
+    """May this Bearer token read the box's full status? Never raises.
+
+    True for accounts' agent-health token for this box, or the user's own
+    session token (the same checks require_self_jwt makes). BLOCKING: a JWKS
+    refetch is a synchronous urllib call of up to 30 s, so run it off the event
+    loop, and capped (main.py), since anyone can send a Bearer header.
+    """
+    ok = False
+    health_purpose = False
+    reason = ""
+    if _AGENT_USERNAME is None:
+        reason = "not bootstrapped"
+    elif not authorization or not authorization.lower().startswith("bearer "):
+        reason = "no bearer token"
+    else:
+        token = authorization[len("Bearer "):].strip()
+        try:
+            signing_key = _jwks_client.get_signing_key_from_jwt(token)
+            claims = jwt.decode(
+                token, signing_key.key, algorithms=["RS256"], issuer=EXPECTED_ISSUER,
+                leeway=_HEALTH_LEEWAY_SECONDS,
+                options={"verify_aud": False, "require": ["exp", "iat", "sub"]},
+            )
+            health_purpose = claims.get("purpose") == PURPOSE_AGENT_HEALTH
+            if health_purpose:
+                # The audience is checked here, not in decode: a session token
+                # carries none, and must not fail on its absence.
+                aud = claims.get("aud")
+                auds = aud if isinstance(aud, list) else [aud]
+                reason = _health_claims_ok(claims)
+                if not reason and HEALTH_AUDIENCE not in auds:
+                    reason = f"aud does not include {HEALTH_AUDIENCE!r}"
+            else:
+                try:
+                    _require_subject_is_self(claims)
+                    _require_session_token(claims)
+                    _require_mfa_satisfied(claims)
+                except HTTPException as e:
+                    reason = str(e.detail)
+            ok = not reason
+        except jwt.PyJWKClientConnectionError as e:
+            reason = f"JWKS unreachable: {e}"
+        except (jwt.PyJWTError, KeyError, TypeError, ValueError) as e:
+            reason = f"invalid token: {e}"
+        except Exception as e:  # noqa: BLE001 -- liveness must never 500 on a token check
+            # PyJWKClient wraps only URLError/TimeoutError; a reset or short read
+            # of the JWKS body (OSError, http.client.IncompleteRead) would escape.
+            reason = f"token check failed: {type(e).__name__}: {e}"
+    if not ok and health_purpose:
+        # Only accounts' own agent-health token failing (wrong box, life,
+        # audience) is worth a line: that is a misconfiguration. Junk and any
+        # other token are DEBUG: the public port must not flood the journal.
+        logger.info("/health detail withheld: %s", reason)
+    elif not ok and authorization:
+        logger.debug("/health detail withheld: %s", reason)
+    return ok
+
+
 # -- Credential pushes from accounts (DAT-510) ------------------------------
 #
 # POST /v1/credentials/update is reachable from the internet (the jump server
@@ -389,10 +559,6 @@ def check_credential_push(authorization: str | None, raw_body: bytes, now: float
     The caller decides what a failed check means (report-only or refuse); this
     only says whether the push is accounts', for this box, for this body.
     """
-    import hashlib
-    import hmac
-    import time
-
     now = time.time() if now is None else now
     if _AGENT_USERNAME is None:
         return CredentialPushCheck(False, "agent not bootstrapped")
