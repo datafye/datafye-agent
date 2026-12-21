@@ -272,11 +272,14 @@ async def require_accounts_lifecycle_jwt(authorization: str | None = Header(defa
     return claims
 
 
-# The purposes a user session token may carry (DAT-511). Mirrors accounts'
-# JwtService.isSessionToken: purpose absent or "session". Absent stays only
-# until accounts stamps "session" on every session token (DAT-512); N5
-# requires "session" exactly.
-_SESSION_PURPOSES = (None, "session")
+# The purposes a user session token may carry (DAT-511, DAT-512). "session"
+# exactly, as N5 requires. Absent used to pass too, while accounts still minted
+# sessions without a purpose; accounts has stamped "session" on every session
+# since 1.0.84 (live 2026-12-19 09:43 UTC), and every other token it signs
+# carries an explicit purpose (checked across JwtService's eleven claim sites),
+# so after one session lifetime no valid user token lacks one. A token with no
+# purpose is now either very old or not a session, and both are refused.
+_SESSION_PURPOSES = ("session",)
 
 
 def _require_session_token(claims: dict) -> None:

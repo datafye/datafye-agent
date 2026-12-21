@@ -1968,18 +1968,21 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
 ### Only a SESSION token acts as the user (DAT-511)
 
 `auth.require_self_jwt` guards every user-facing route. It now demands a session token:
-`purpose` absent or `"session"` (`_SESSION_PURPOSES`, mirroring accounts'
-`JwtService.isSessionToken`), and refuses anything else with **401 "Token is not a session token"**.
+`purpose == "session"` exactly (`_SESSION_PURPOSES`), and refuses anything else, a missing purpose
+included, with **401 "Token is not a session token"**.
 
 - ⚠️ **It was a denylist that named only `mfa-pending`.** Accounts signs every token with one key and
   one issuer, so a valid signature says only "accounts made this". Every other purpose passed as the
   user, including the **90-day `deployment` token in this agent's own `os.environ`** (DAT-404), which
   every tool the model runs can read, and MCP / OAuth-client tokens. An allowlist also refuses the
   purposes accounts has not invented yet.
-- **`absent` stays allowed only until accounts stamps `purpose=session` on every session (DAT-512)**,
-  then both drop it. Datafye sessions carry no purpose today; N5 already requires `session` exactly.
+- **A missing purpose is refused since DAT-512 step 2**, as N5 already did. Accounts has stamped
+  `purpose=session` on every session since 1.0.84 (live 2026-12-19 09:43 UTC), and every other token it
+  signs carries an explicit purpose. So after one session lifetime (2026-12-20 09:43 UTC) no valid user
+  token lacks one, and accounts and the agent each dropped "absent" on their own after that time. ⚠️
+  The change must not ride a cut that ships BEFORE that time.
 - Accounts' own calls to guarded routes (reconcile, export, conversation log, archive) use plain
-  `signToken`, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
+  `signToken`, which stamps `purpose=session` since 1.0.84, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
   own guards.
 - Tests: `tests/session_purpose.py` (every purpose through the real guard, signature stubbed) and
   `tests/project_archive_api.py` (signed `deployment`/`mcp`/`agent-bootstrap` tokens refused on a real

@@ -236,7 +236,7 @@ def main():
         check("post-bootstrap: anthropic key validated",
               h.get("anthropic_key_status") in ("ok", "unvalidated"))
 
-        self_jwt = mint({"sub": USER})
+        self_jwt = mint({"sub": USER, "purpose": "session"})
 
         # --- system skills are listed -----------------------------------
         sysk = get_skills(self_jwt, STRAT_A)
