@@ -704,9 +704,13 @@ an unknown kid does: after any successful JWKS fetch it refetches at most once p
   which is one more reason for the pin). ⚠️ **Kept on purpose**: `/health` checks any Bearer token
   (DAT-554), so without it every made-up kid would make the box fetch accounts' JWKS.
 - **The cost**: for up to 30 s after accounts rotates its key, a token with the new kid is refused as
-  unknown, **401, not the 503** "JWKS unreachable". A refused credential push is re-sent when accounts'
-  poll sees the generation has not moved; the health poll reads as unknown for a poll; a session gets
-  one 401.
+  unknown, **401, not the 503** "JWKS unreachable". ⚠️ **A refused credential push is NOT re-sent**
+  (df-accounts-developer, accounts main f280306): it is sent once, a refusal does not move
+  `credentials_generation`, so the drift check sees no drift; the value arrives only at the next
+  bootstrap (start, resize, wake) or the next credential change. A refused `/bootstrap` IS retried
+  every poll, and the pushes in its pass ride with it. The health poll reads as unknown for a poll; a
+  session gets one 401. Accounts never rotates its key on its own (`jwt-signing-key.json` is made once),
+  so the window follows only an operator replacing that file.
 - `tests/credential_push.py` covers both sides: the new key refused inside the cooldown and accepted
   after it, and the JWKS-down 503 only once the cooldown has passed (it fails on 2.12.1). The run is
   ~3.5 min because it waits the cooldown out twice.
