@@ -281,9 +281,12 @@ def run_report():
               a.stored_names())
 
         # Accounts' JWKS unreachable: the agent cannot even look, and still applies the push.
-        # The cached kid would not fetch, so a fresh kid is what makes it go and try.
+        # The cached kid would not fetch, so a fresh kid is what makes it go and try, and only
+        # once the refresh cooldown since the last fetch has passed (DAT-583). Without the wait
+        # this passed or failed on how fast the machine ran the checks above.
         a.jwks.terminate()
         a.jwks.wait(timeout=10)
+        time.sleep(auth_module_cooldown() + 1)
         before = a.configured("connecttrade")
         for i, provider in enumerate(["connecttrade_client_id", "connecttrade_client_secret",
                                       "connecttrade_user_id", "connecttrade_user_secret"]):

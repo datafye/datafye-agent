@@ -712,8 +712,8 @@ an unknown kid does: after any successful JWKS fetch it refetches at most once p
   session gets one 401. Accounts never rotates its key on its own (`jwt-signing-key.json` is made once),
   so the window follows only an operator replacing that file.
 - `tests/credential_push.py` covers both sides: the new key refused inside the cooldown and accepted
-  after it, and the JWKS-down 503 only once the cooldown has passed (it fails on 2.12.1). The run is
-  ~3.5 min because it waits the cooldown out twice.
+  after it, and JWKS-down (503 in enforce, "unreachable" in report) only once the cooldown has passed (it fails on 2.12.1). The run is
+  ~4 min because it waits the cooldown out three times.
 
 ### The first message after a boot or a wake must not time out (DAT-47)
 
