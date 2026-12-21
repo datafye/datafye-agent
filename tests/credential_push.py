@@ -88,7 +88,7 @@ def _sign(claims, key=None, kid="test"):
 
 def _session():
     now = int(time.time())
-    return _sign({"sub": _USER, "iss": _ISSUER, "iat": now, "exp": now + 900})
+    return _sign({"sub": _USER, "iss": _ISSUER, "purpose": "session", "iat": now, "exp": now + 900})
 
 
 def _body(provider, n):
