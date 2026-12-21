@@ -703,6 +703,30 @@ you are looking at a dev venv rather than production.
   moves to the pin on its next agent upgrade. `tests/sdk_pin.py` covers it. Changing the
   version is the SDK upgrade (DAT-306), never a drive-by edit.
 
+### PyJWT is pinned, and a rotated accounts key waits out a 30 s cooldown (DAT-583)
+
+`pyjwt[crypto]` was a range (`>=2.8.0`), so a box got whatever was newest the day its venv was built,
+and the installer's `pip install -r` (no `-U`) never moved an existing venv. PyJWT 2.15 changed what
+an unknown kid does: after any successful JWKS fetch it refetches at most once per `cooldown_duration`
+(default 30 s). A clean CI install (2.15.1) and the dev venv (2.12.1) disagreed on `credential_push`.
+
+- **Pinned `==2.15.1`**, like the SDK (DAT-486). An exact pin also moves every existing venv on its next
+  upgrade, because `pip install -r` installs a pinned version the venv does not have.
+- **`auth.JWKS_REFRESH_COOLDOWN_SECONDS = 30`, passed explicitly** (older PyJWT refuses the argument,
+  which is one more reason for the pin). ⚠️ **Kept on purpose**: `/health` checks any Bearer token
+  (DAT-554), so without it every made-up kid would make the box fetch accounts' JWKS.
+- **The cost**: for up to 30 s after accounts rotates its key, a token with the new kid is refused as
+  unknown, **401, not the 503** "JWKS unreachable". ⚠️ **A refused credential push is NOT re-sent**
+  (df-accounts-developer, accounts main f280306): it is sent once, a refusal does not move
+  `credentials_generation`, so the drift check sees no drift; the value arrives only at the next
+  bootstrap (start, resize, wake) or the next credential change. A refused `/bootstrap` IS retried
+  every poll, and the pushes in its pass ride with it. The health poll reads as unknown for a poll; a
+  session gets one 401. Accounts never rotates its key on its own (`jwt-signing-key.json` is made once),
+  so the window follows only an operator replacing that file.
+- `tests/credential_push.py` covers both sides: the new key refused inside the cooldown and accepted
+  after it, and JWKS-down (503 in enforce, "unreachable" in report) only once the cooldown has passed (it fails on 2.12.1). The run is
+  ~4 min because it waits the cooldown out three times.
+
 ### The first message after a boot or a wake must not time out (DAT-47)
 
 The first `/v1/chat` on a cold box could die with the SDK's **`Control request timeout:
@@ -1956,18 +1980,21 @@ replace a user's Anthropic key, broker or GitHub credentials. Accounts signs eve
 ### Only a SESSION token acts as the user (DAT-511)
 
 `auth.require_self_jwt` guards every user-facing route. It now demands a session token:
-`purpose` absent or `"session"` (`_SESSION_PURPOSES`, mirroring accounts'
-`JwtService.isSessionToken`), and refuses anything else with **401 "Token is not a session token"**.
+`purpose == "session"` exactly (`_SESSION_PURPOSES`), and refuses anything else, a missing purpose
+included, with **401 "Token is not a session token"**.
 
 - ⚠️ **It was a denylist that named only `mfa-pending`.** Accounts signs every token with one key and
   one issuer, so a valid signature says only "accounts made this". Every other purpose passed as the
   user, including the **90-day `deployment` token in this agent's own `os.environ`** (DAT-404), which
   every tool the model runs can read, and MCP / OAuth-client tokens. An allowlist also refuses the
   purposes accounts has not invented yet.
-- **`absent` stays allowed only until accounts stamps `purpose=session` on every session (DAT-512)**,
-  then both drop it. Datafye sessions carry no purpose today; N5 already requires `session` exactly.
+- **A missing purpose is refused since DAT-512 step 2**, as N5 already did. Accounts has stamped
+  `purpose=session` on every session since 1.0.84 (live 2026-12-19 09:43 UTC), and every other token it
+  signs carries an explicit purpose. So after one session lifetime (2026-12-20 09:43 UTC) no valid user
+  token lacks one, and accounts and the agent each dropped "absent" on their own after that time. ⚠️
+  The change must not ride a cut that ships BEFORE that time.
 - Accounts' own calls to guarded routes (reconcile, export, conversation log, archive) use plain
-  `signToken`, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
+  `signToken`, which stamps `purpose=session` since 1.0.84, so nothing legitimate is refused. Lifecycle, bootstrap and credential pushes have their
   own guards.
 - Tests: `tests/session_purpose.py` (every purpose through the real guard, signature stubbed) and
   `tests/project_archive_api.py` (signed `deployment`/`mcp`/`agent-bootstrap` tokens refused on a real

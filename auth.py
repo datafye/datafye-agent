@@ -64,9 +64,20 @@ EXPECTED_ISSUER = os.getenv("DATAFYE_AGENT_ACCOUNTS_ISSUER", "https://accounts.d
 _CLOCK_SKEW_LEEWAY_SECONDS = int(os.getenv("DATAFYE_AGENT_JWT_LEEWAY_SECONDS", "60"))
 
 # PyJWKClient lazily fetches JWKS on the first verification, then caches
-# the keys for `lifespan` seconds. On a key-id miss it refetches — handles
-# accounts rotating its signing key without an agent restart.
-_jwks_client = PyJWKClient(JWKS_URL, cache_keys=True, lifespan=3600)
+# the keys for `lifespan` seconds. On a key-id miss it refetches, which handles
+# accounts rotating its signing key without an agent restart, but at most once
+# per JWKS_REFRESH_COOLDOWN_SECONDS after a successful fetch (DAT-583).
+#
+# The cooldown is deliberate. Anyone can send a Bearer token with a made-up kid
+# to the public /health (DAT-554), and without it every such token would make
+# this box fetch accounts' JWKS. The cost: for up to this long after accounts
+# rotates its key, a token signed with the NEW key is refused as unknown (401),
+# not reported as "JWKS unreachable" (503). PyJWT is pinned exactly in
+# requirements.txt because older versions refetch on every miss and refuse this
+# argument.
+JWKS_REFRESH_COOLDOWN_SECONDS = 30
+_jwks_client = PyJWKClient(JWKS_URL, cache_keys=True, lifespan=3600,
+                           cooldown_duration=JWKS_REFRESH_COOLDOWN_SECONDS)
 
 # Set by main.py's /bootstrap handler once the accounts bootstrap push
 # establishes the agent's identity. None until then.
@@ -261,11 +272,14 @@ async def require_accounts_lifecycle_jwt(authorization: str | None = Header(defa
     return claims
 
 
-# The purposes a user session token may carry (DAT-511). Mirrors accounts'
-# JwtService.isSessionToken: purpose absent or "session". Absent stays only
-# until accounts stamps "session" on every session token (DAT-512); N5
-# requires "session" exactly.
-_SESSION_PURPOSES = (None, "session")
+# The purposes a user session token may carry (DAT-511, DAT-512). "session"
+# exactly, as N5 requires. Absent used to pass too, while accounts still minted
+# sessions without a purpose; accounts has stamped "session" on every session
+# since 1.0.84 (live 2026-12-19 09:43 UTC), and every other token it signs
+# carries an explicit purpose (checked across JwtService's eleven claim sites),
+# so after one session lifetime no valid user token lacks one. A token with no
+# purpose is now either very old or not a session, and both are refused.
+_SESSION_PURPOSES = ("session",)
 
 
 def _require_session_token(claims: dict) -> None:

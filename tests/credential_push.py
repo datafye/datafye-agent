@@ -77,9 +77,17 @@ _rogue_pem = _rogue.private_bytes(serialization.Encoding.PEM, serialization.Priv
 
 _jwks_dir = _TMP / "jwks"
 (_jwks_dir / "datafye-accounts-api" / "v1" / "auth").mkdir(parents=True)
-(_jwks_dir / "datafye-accounts-api" / "v1" / "auth" / "jwks").write_text(json.dumps(
-    {"keys": [{"kty": "RSA", "kid": "test", "use": "sig", "alg": "RS256",
-               "n": _b64(_numbers.n, 256), "e": _b64(_numbers.e, 3)}]}))
+_jwks_file = _jwks_dir / "datafye-accounts-api" / "v1" / "auth" / "jwks"
+
+
+def _publish(*kids):
+    """What the stub accounts JWKS serves: the test key under each of these kids."""
+    _jwks_file.write_text(json.dumps(
+        {"keys": [{"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+                   "n": _b64(_numbers.n, 256), "e": _b64(_numbers.e, 3)} for kid in kids]}))
+
+
+_publish("test")
 
 
 def _sign(claims, key=None, kid="test"):
@@ -88,7 +96,15 @@ def _sign(claims, key=None, kid="test"):
 
 def _session():
     now = int(time.time())
-    return _sign({"sub": _USER, "iss": _ISSUER, "iat": now, "exp": now + 900})
+    return _sign({"sub": _USER, "iss": _ISSUER, "purpose": "session", "iat": now, "exp": now + 900})
+
+
+def auth_module_cooldown():
+    """auth.JWKS_REFRESH_COOLDOWN_SECONDS, read from the source: importing auth here would
+    build its JWKS client in this process."""
+    import re
+    src = (_ROOT / "auth.py").read_text()
+    return int(re.search(r"^JWKS_REFRESH_COOLDOWN_SECONDS = (\d+)$", src, re.M).group(1))
 
 
 def _body(provider, n):
@@ -265,9 +281,12 @@ def run_report():
               a.stored_names())
 
         # Accounts' JWKS unreachable: the agent cannot even look, and still applies the push.
-        # The cached kid would not fetch, so a fresh kid is what makes it go and try.
+        # The cached kid would not fetch, so a fresh kid is what makes it go and try, and only
+        # once the refresh cooldown since the last fetch has passed (DAT-583). Without the wait
+        # this passed or failed on how fast the machine ran the checks above.
         a.jwks.terminate()
         a.jwks.wait(timeout=10)
+        time.sleep(auth_module_cooldown() + 1)
         before = a.configured("connecttrade")
         for i, provider in enumerate(["connecttrade_client_id", "connecttrade_client_secret",
                                       "connecttrade_user_id", "connecttrade_user_secret"]):
@@ -369,15 +388,38 @@ def run_enforce():
         check("[enforce] ...and its name is gone from the store, not kept as \"\"",
               "massive_api_key" not in a.stored_names(), a.stored_names())
 
+        # DAT-583: accounts rotates its key. The agent refetches the JWKS on an
+        # unknown kid at most once per cooldown after a successful fetch, so a
+        # token signed with the new key is refused (401, not 503) until it ends,
+        # and accepted after. The cooldown stops strangers on the public /health
+        # making the box refetch accounts' keys with made-up kids.
+        print("== enforce, accounts rotates its key ==")
+        cooldown = auth_module_cooldown()
+        _publish("test", "rotated")
+        try:
+            r = a.push(_body("hwai_api_key", 30), _push_token(_body("hwai_api_key", 30), _kid="rotated"))
+            check("[enforce] a new key inside the refresh cooldown is refused, 401",
+                  r.status_code == 401 and "no accounts key" in r.text, f"{r.status_code} {r.text[:200]}")
+            check("[enforce] ...and nothing was written", a.configured("hwai") is False)
+            time.sleep(cooldown + 1)
+            b = _body("hwai_api_key", 31)
+            r = a.push(b, _push_token(b, _kid="rotated"))
+            check(f"[enforce] after the {cooldown} s cooldown the new key is fetched and accepted, 204",
+                  r.status_code == 204, f"{r.status_code} {r.text[:200]}")
+        finally:
+            _publish("test")
+
         print("== enforce, with the accounts JWKS unreachable ==")
         a.jwks.terminate()
         a.jwks.wait(timeout=10)
-        # The known kid is cached, so a fresh kid is what makes the agent go and look.
-        b = _body("hwai_api_key", 40)
-        r = a.push(b, _push_token(b, _kid="rotated"))
+        # Past the cooldown, a kid the agent has never seen makes it go and look;
+        # with the JWKS down that is 503 (retry), never 401.
+        time.sleep(cooldown + 1)
+        b = _body("massive_api_key", 40)
+        r = a.push(b, _push_token(b, _kid="rotated-again"))
         check("[enforce] JWKS unreachable is 503, not 401", r.status_code == 503,
               f"{r.status_code} {r.text[:200]}")
-        check("[enforce] ...and nothing was written", a.configured("hwai") is False)
+        check("[enforce] ...and nothing was written", a.configured("massive") is False)
     finally:
         a.stop()
 
