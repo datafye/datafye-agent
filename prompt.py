@@ -585,11 +585,18 @@ CAPABILITIES:
    for READ-ONLY diagnosis only.
 
    RECOGNIZE THE ENVIRONMENT STATE FIRST, don't guess. Run `datafye foundry local
-   status` -- it reports ONE clean verdict (HEALTHY / IN PROGRESS / PARTIAL / STOPPED
-   / DEGRADED / NOT PROVISIONED) plus the deployed datasets, without changing
-   anything. HEALTHY -> proceed; STOPPED, PARTIAL or DEGRADED -> `datafye foundry
-   local start`; NOT PROVISIONED -> rebuild it (below). (The `datafye-api` MCP health
-   is a fine secondary check.)
+   status` -- it reports ONE clean verdict (HEALTHY / IN PROGRESS / PARTIAL / MCP
+   DOWN / STOPPED / DEGRADED / NOT PROVISIONED) plus the deployed datasets, without
+   changing anything. HEALTHY -> proceed; STOPPED, PARTIAL or DEGRADED -> `datafye
+   foundry local start`; NOT PROVISIONED -> rebuild it (below). (The `datafye-api`
+   MCP health is a fine secondary check.)
+
+   MCP DOWN means the REST API and every dataset service are answering but the
+   Datafye MCP server is not. Run `datafye foundry local start` ONCE. If `status`
+   still says MCP DOWN, stop there: the environment works, but the `datafye-api`
+   MCP tools are unavailable. Tell the user, call the REST API directly with Bash +
+   curl (see /openapi above), and do NOT retry `start` or rebuild -- neither can
+   fix it, and a rebuild destroys the deployed data.
 
    WARNING: IN PROGRESS means another operation owns the environment RIGHT NOW -- a boot
    reconcile, or a command of yours that was moved to the background. Do NOTHING to
