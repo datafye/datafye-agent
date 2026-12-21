@@ -230,6 +230,23 @@ def _no_provision(text):
     assert "dataset add" in text, "the model is not told how to add a dataset"
 
 
+@check("MCP DOWN gets one start, then no retry and no rebuild")
+def _mcp_down(text):
+    # The deploy engine's MCP DOWN verdict (engine 2.0.68): REST and every
+    # dataset service answer, the MCP server does not. `start` cannot fix an
+    # MCP image that cannot be pulled, so treating it like PARTIAL would loop
+    # the model on `start`, and a rebuild would destroy the user's data.
+    flat = " ".join(text.split())
+    assert "MCP DOWN means" in flat, "the prompt does not explain MCP DOWN"
+    rule = flat.split("MCP DOWN means", 1)[1][:600]
+    assert "ONCE" in rule, "MCP DOWN is not limited to one start"
+    assert "do NOT retry" in rule, "MCP DOWN does not forbid retrying start"
+    assert "rebuild" in rule, "MCP DOWN does not rule out a rebuild"
+    start_line = flat.split("HEALTHY -> proceed;", 1)[1][:120]
+    assert "MCP DOWN" not in start_line, \
+        "MCP DOWN is grouped with the verdicts that loop on start"
+
+
 # ---------------------------------------------------------------- rendering
 
 @check("the prompt renders without an app preview base (self-hosted)")

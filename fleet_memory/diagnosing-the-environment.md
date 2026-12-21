@@ -42,6 +42,10 @@ anything:
   not start anything.
 - **PARTIAL** -- some services answer and some do not. `start` converges this;
   it is not a reason to rebuild.
+- **MCP DOWN** -- the REST API and every dataset service answer, but the
+  Datafye MCP server does not. `start` once; if it is still MCP DOWN, the
+  environment works without the MCP tools. Use the REST API directly and tell
+  the user. Do not retry `start` and do not rebuild.
 - **DEGRADED** / **STOPPED** -- `start` first.
 - **NOT PROVISIONED** -- nothing is deployed.
 

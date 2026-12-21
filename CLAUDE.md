@@ -288,6 +288,18 @@ Two real problems came out of it, and the prompt now handles both:
   silence is not evidence of absence** for recently-shipped things — check `--help` or
   `/openapi` before declaring something unsupported. Filed as **DAT-216**.
 
+### MCP DOWN gets one `start`, never a loop (deploy engine 2.0.68)
+
+`datafye foundry local status` gained a verdict in datafye-deploy (engine 2.0.68): **MCP DOWN**, meaning
+the REST API and every dataset service answer but the Datafye MCP server does not. It is deliberately
+NOT folded into PARTIAL. The prompt sends STOPPED, PARTIAL and DEGRADED to `start`, and `start` cannot
+fix an MCP image that cannot be pulled, so treating it as PARTIAL would loop the model on `start`. The
+prompt (and `fleet_memory/diagnosing-the-environment.md`) says: `start` ONCE; if still MCP DOWN, tell the
+user the MCP tools are unavailable, use the REST API with curl, and never retry or rebuild.
+`tests/test_prompt_audit.py` pins it, including that MCP DOWN is not on the `start` line (the check fails
+without the prompt change). `foundry.py` reads the API, not the verdict text, and `foundry-boot.sh` reads
+only the `Provisioned:` and `API:` lines, so neither is affected.
+
 ### Projects, not strategies
 
 The entity is a **project** everywhere now. Accounts mints project ids, the SPA
