@@ -16,8 +16,10 @@ python-multipart>=0.0.9
 cryptography>=42.0.0
 msgpack>=1.0.0
 
-# JWT validation against accounts' JWKS (auth.py)
-pyjwt[crypto]>=2.8.0
+# JWT validation against accounts' JWKS (auth.py). EXACT, never a range (DAT-583): boxes built
+# on different days got different PyJWT, and 2.15 changed what an unknown key id does (a 30 s
+# refresh cooldown). auth.py passes cooldown_duration, which older versions refuse.
+pyjwt[crypto]==2.15.1
 
 # Parsing the deployment descriptor YAML: env_status (main.py) and the
 # readiness block's symbols/broker/mode (foundry.py)
