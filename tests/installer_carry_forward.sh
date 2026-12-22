@@ -84,6 +84,53 @@ grep -q 'rm -f "${INSTALL_TOKEN_FILE}"' <<< "${amic}" \
 grep -q 'AMI cleanup refused: a secret would ship in the image' <<< "${amic}" \
   && ok "--ami-cleanup fails the bake when a secret survives" || fail "--ami-cleanup does not fail on a surviving secret"
 
+echo "== the image carries no SSH private key or build-time login (DAT-557) =="
+# Run the template's own two SSH loops against a fake root: the cleanup, then the leak
+# check. Only the directory list is rewritten, so the loops tested are the ones shipped.
+ssh_loops=$(awk '/for _ssh in \/root\/.ssh \/home\/\*\/.ssh; do/,/^    done$/' <<< "${amic}")
+[ "$(grep -c 'for _ssh in' <<< "${ssh_loops}")" -eq 2 ] \
+  && ok "--ami-cleanup has the SSH cleanup and the SSH leak check" \
+  || fail "--ami-cleanup is missing the SSH cleanup or the SSH leak check"
+fake=$(mktemp -d)
+run_ssh_loops() {  # $1 = a fake root; prints the leaks
+    local root="$1"
+    local body="${ssh_loops//\/root\/.ssh \/home\/\*\/.ssh/${root}/root/.ssh ${root}/home/*/.ssh}"
+    bash -c "_leaks=''; ${body}
+echo \"\${_leaks}\""
+}
+key='-----BEGIN OPENSSH PRIVATE KEY-----'
+mkdir -p "${fake}/root/.ssh" "${fake}/home/rumi/.ssh" "${fake}/home/datafye/.ssh"
+printf '%s\nx\n' "${key}" > "${fake}/home/rumi/.ssh/id_rsa"
+echo 'ssh-rsa AAAA rumi@base' > "${fake}/home/rumi/.ssh/id_rsa.pub"
+printf 'ssh-rsa AAAAfleet rumi-fleet\nssh-rsa AAAApk packer_6a1b2c3d-0000-4e5f-8a9b-0c1d2e3f4a5b\n' > "${fake}/home/rumi/.ssh/authorized_keys"
+printf 'ssh-rsa AAAApk packer_6a1b2c3d-0000-4e5f-8a9b-0c1d2e3f4a5b\n' > "${fake}/root/.ssh/authorized_keys"
+leaks=$(run_ssh_loops "${fake}")
+[ ! -e "${fake}/home/rumi/.ssh/id_rsa" ] && [ ! -e "${fake}/home/rumi/.ssh/id_rsa.pub" ] \
+  && ok "id_rsa and id_rsa.pub are deleted" || fail "id_rsa survives --ami-cleanup"
+! grep -q packer_ "${fake}/home/rumi/.ssh/authorized_keys" "${fake}/root/.ssh/authorized_keys" \
+  && ok "Packer's authorized_keys lines are removed for rumi and root" || fail "a packer_ line survives"
+grep -q 'rumi-fleet' "${fake}/home/rumi/.ssh/authorized_keys" \
+  && ok "the other authorized_keys lines are kept" || fail "the cleanup removed a key Rumi needs"
+[ -z "${leaks// /}" ] && ok "a cleaned image passes the leak check" || fail "a cleaned image is refused:${leaks}"
+printf '%s\nx\n' "${key}" > "${fake}/home/datafye/.ssh/id_ed25519"
+echo 'ssh-rsa AAAApk packer_late' >> "${fake}/root/.ssh/authorized_keys"
+# The leak check alone this time, so nothing deletes what it should catch.
+check_only=$(awk '/DAT-557: any private key/{f=1} f' <<< "${amic}" | awk '/for _ssh in/,/^    done$/')
+check_only="${check_only//\/root\/.ssh \/home\/\*\/.ssh/${fake}/root/.ssh ${fake}/home/*/.ssh}"
+leaks=$(bash -c "_leaks=''; ${check_only}
+echo \"\${_leaks}\"")
+grep -q "${fake}/home/datafye/.ssh/id_ed25519" <<< "${leaks}" \
+  && ok "a private key of any other name fails the bake" || fail "an unknown private key is not caught: ${leaks}"
+grep -q "${fake}/root/.ssh/authorized_keys:packer_" <<< "${leaks}" \
+  && ok "a surviving packer_ line fails the bake" || fail "a surviving packer_ line is not caught: ${leaks}"
+grep -q -- '-----BEGIN' <<< "${leaks}" \
+  && fail "the leak check prints key material" || ok "the leak check names files only, never key material"
+rm -rf "${fake}"
+grep -q 'default *= *"ami-03d098d2931d8e2be"' "${HERE}/../install/packer/agent-hosted.pkr.hcl" \
+  && ok "the bake starts from Rumi worker v3" || fail "the bake does not start from Rumi worker v3"
+grep -q 'default *= *"ami-007009ba912f34d31"' "${HERE}/../install/packer/agent-hosted.pkr.hcl" \
+  && fail "the bake still defaults to Rumi worker v1" || ok "the bake no longer defaults to v1"
+
 echo "== a flag that exists must be persisted, or be a deliberate one-shot =="
 # Flags about THIS invocation only. Carrying them forward would re-apply an
 # instruction the operator gave once: --agent-source in particular would re-seed
