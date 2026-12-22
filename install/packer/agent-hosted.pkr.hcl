@@ -73,8 +73,8 @@ variable "data_volume_size_gb" {
 
 variable "source_ami" {
   type        = string
-  default     = "ami-007009ba912f34d31"   # RUMI_SERVICE_WORKER_AMI_V1 (per AwsProvisioner.java)
-  description = "Source AMI to bake on top of. Defaults to the Rumi Service Worker AMI v1; bump when AwsProvisioner advances RUMI_SERVICE_WORKER_AMI_LATEST."
+  default     = "ami-03d098d2931d8e2be"   # RUMI_SERVICE_WORKER_AMI_V3 = LATEST in Management 2.0.110 (RUMI-541)
+  description = "Source AMI to bake on top of. Defaults to the Rumi Service Worker AMI v3 (RUMI-541). Bump when AwsProvisioner advances RUMI_SERVICE_WORKER_AMI_LATEST."
 }
 
 variable "agent_branch" {

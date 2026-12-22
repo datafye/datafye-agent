@@ -1698,6 +1698,22 @@ if [ "$AMI_CLEANUP" = true ]; then
     # DAT-561: the build token is Datafye's, never a launched box's.
     rm -f "${INSTALL_TOKEN_FILE}"
 
+    # DAT-557: an image carries no SSH private key and no build-time login: every box
+    # launched from it would share them. Delete id_rsa/id_rsa.pub and Packer's temporary
+    # "packer_<uuid>" authorized_keys line; every other authorized_keys line stays, since
+    # Rumi reaches the box with them. Packer's session is already authenticated, so
+    # removing its line here does not cut the bake off.
+    for _ssh in /root/.ssh /home/*/.ssh; do
+        [ -d "${_ssh}" ] || continue
+        rm -f "${_ssh}/id_rsa" "${_ssh}/id_rsa.pub"
+        if [ -f "${_ssh}/authorized_keys" ]; then
+            # Rewritten in place with cat, not replaced, so its owner and mode stay.
+            grep -v 'packer_' "${_ssh}/authorized_keys" > "${_ssh}/.authorized_keys.dat557" || true
+            cat "${_ssh}/.authorized_keys.dat557" > "${_ssh}/authorized_keys"
+            rm -f "${_ssh}/.authorized_keys.dat557"
+        fi
+    done
+
     # Clean Docker
     docker system prune -f 2>/dev/null || true
 
@@ -1717,6 +1733,18 @@ if [ "$AMI_CLEANUP" = true ]; then
         if grep -qE 'url *= *https?://[^/]*@' "${_cfg}"; then _leaks="${_leaks} ${_cfg}"; fi
     done
     if [ -e "${INSTALL_TOKEN_FILE}" ]; then _leaks="${_leaks} ${INSTALL_TOKEN_FILE}"; fi
+    # DAT-557: any private key in a user's .ssh, whatever its name, and any Packer line
+    # left in an authorized_keys. A key the cleanup above does not know about fails the
+    # bake instead of being deleted unseen: someone decides what it was.
+    for _ssh in /root/.ssh /home/*/.ssh; do
+        [ -d "${_ssh}" ] || continue
+        for _f in $(grep -lsE -- '-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----' "${_ssh}"/* 2>/dev/null); do
+            _leaks="${_leaks} ${_f}"
+        done
+        if [ -f "${_ssh}/authorized_keys" ] && grep -q 'packer_' "${_ssh}/authorized_keys"; then
+            _leaks="${_leaks} ${_ssh}/authorized_keys:packer_"
+        fi
+    done
     if [ -n "${_leaks}" ]; then
         # Names and paths only, never a value.
         error "AMI cleanup refused: a secret would ship in the image:${_leaks}"

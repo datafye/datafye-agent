@@ -1167,6 +1167,12 @@ Now:
   a git remote under `/opt/datafye`, or the token file. By **pattern**, not a list of names, so a
   secret-bearing key added later cannot be missed. It names keys and paths, never values.
   df-release-manager's bake gate (DAT-557) checks the same from outside.
+- **No SSH private key or build-time login ships in the image (DAT-557).** The template bakes from Rumi
+  worker v3. `--ami-cleanup` deletes `id_rsa`/`id_rsa.pub` and every `packer_` line in `/root/.ssh` and
+  `/home/*/.ssh` (other `authorized_keys` lines stay: Rumi reaches the box with them), and the leak check
+  fails the bake on ANY private key there, whatever its name, or a surviving `packer_` line. An unknown
+  key is refused rather than deleted, so someone decides what it was. A bake is not live until accounts'
+  `DATAFYE_ACCOUNTS_AGENT_AMI_ID` names it (df-release-manager).
 - ⚠️ **A box already installed with `--github-token` keeps its pollution until something clears
   it.** The upgrade moves the token out of `agent.env` and fixes the remotes, but a user store
   seeded with it still holds it as `github_token`; clear it from the console (an empty push
